@@ -17,7 +17,7 @@ import FileList from '@/components/FileList.vue'
 import MediaPreviewDialog from '@/components/MediaPreviewDialog.vue'
 import PathCard from '@/components/PathCard.vue'
 import {
-  fetchManagedFileBlob, fetchPreviewBlob, getInspectionStatus,
+  fetchManagedFileBlob, fetchPreviewBlob, getInspectionConfig, getInspectionStatus,
   openInspectionFolder, startInspection, stopInspection
 } from '@/api/inspection'
 import { getActiveAudioRecording, startAudioRecording, stopAudioRecording } from '@/api/audio'
@@ -32,7 +32,9 @@ const POLL_INTERVAL = 2000
 
 const media = ref('both')                        // video / both / audio
 const selected = ref([])
-const pipeline = ref('passthrough')              // 采集默认不推理：先省 CPU
+// 检测模型：'' = 只录制不推理（默认，省 CPU）；其余为 configs/*.yaml 里启用的模型能力名。
+// 是否跑模型由这里决定，不再单独放一个 pipeline 开关——两个开关会互相矛盾。
+const modelCapability = ref('')
 const durationMode = ref('manual')               // preset / custom / manual
 const presetMinutes = ref(5)
 const customMinutes = ref(15)
@@ -78,6 +80,29 @@ const cameraOptions = computed(() => {
     const id = `cam${String(index + 1).padStart(2, '0')}`
     return { value: id, label: `通道 ${index + 1}（${id}）`, disabled: false }
   })
+})
+
+// 可用模型清单来自后端配置（models 段），不在前端写死模型名。
+const { data: runtimeConfig, load: loadRuntimeConfig } = useAsyncData(
+  async () => {
+    try {
+      return unwrap(await getInspectionConfig({ configType: 'inspection' }), {}) || {}
+    } catch {
+      return {}
+    }
+  },
+  { initialData: {} }
+)
+
+const modelOptions = computed(() => (runtimeConfig.value.models || [])
+  .filter((item) => item.enabled !== false && item.capability)
+  .map((item) => ({ value: item.capability, label: item.displayName || item.id })))
+
+// 选了模型才推理；不选就是纯录制（与旧「模型检测」开关等价）。
+const pipeline = computed(() => (modelCapability.value ? 'inference' : 'passthrough'))
+const modelHint = computed(() => {
+  if (!modelOptions.value.length) return '未配置可用模型，当前只能只录制'
+  return modelCapability.value ? '边录边推理（占 CPU）' : '只录制不推理（推荐采集时使用）'
 })
 
 const isMine = computed(() => Boolean(task.value?.taskRunId))
@@ -278,7 +303,9 @@ async function start() {
         // mode 只是布局提示，真正生效的是 cameraIds
         mode: ({ 1: 'single', 4: 'four', 8: 'eight' }[selected.value.length] || 'custom'),
         durationSeconds: durationSeconds.value,
-        pipeline: pipeline.value
+        pipeline: pipeline.value,
+        // 只录制时不传能力名，避免后端校验一个没被使用的模型。
+        capability: modelCapability.value || undefined
       }), {})
       if (!value?.taskRunId) throw new Error('后端未返回任务编号')
       startedTask = value
@@ -387,7 +414,7 @@ function openPreview(file) {
 }
 
 onMounted(async () => {
-  await loadCameras()
+  await Promise.all([loadCameras(), loadRuntimeConfig()])
   // 默认全选可用通道
   selected.value = cameraOptions.value.filter((item) => !item.disabled).map((item) => item.value)
   active.start()
@@ -477,9 +504,22 @@ onBeforeUnmount(() => {
               </div>
             </el-form-item>
 
-            <el-form-item v-if="wantVideo" label="模型检测">
-              <el-switch v-model="pipeline" active-value="inference" inactive-value="passthrough" />
-              <span class="field-hint">{{ pipeline === 'inference' ? '边录边推理（占 CPU）' : '只录制不推理（推荐采集时使用）' }}</span>
+            <el-form-item v-if="wantVideo" label="检测模型">
+              <el-select
+                v-model="modelCapability"
+                placeholder="选择检测模型"
+                style="width: 220px"
+                :disabled="!modelOptions.length"
+              >
+                <el-option label="关闭（只录制）" value="" />
+                <el-option
+                  v-for="item in modelOptions"
+                  :key="item.value"
+                  :label="item.label"
+                  :value="item.value"
+                />
+              </el-select>
+              <span class="field-hint">{{ modelHint }}</span>
             </el-form-item>
 
             <el-form-item label="采集时长">

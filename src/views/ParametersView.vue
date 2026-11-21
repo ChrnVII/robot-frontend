@@ -55,12 +55,25 @@ const modeText = computed(() => MODE_LABELS[config.value.environment] || config.
 // 运行配置：全部来自后端实际加载的值，不在这里编默认值。
 const runtimeRows = computed(() => [
   { label: '运行模式', value: modeText.value, mono: false },
-  { label: '模型状态', value: config.value.modelEnabled ? '已启用' : '未启用', mono: false },
-  { label: '推理设备', value: config.value.modelDevice || '—', mono: true },
+  { label: '默认检测能力', value: config.value.defaultCapability || '—', mono: true },
   { label: '配置文件', value: config.value.configPath || '—', mono: true },
-  { label: '模型路径', value: config.value.modelPath || '—', mono: true },
   { label: '结果目录', value: config.value.resultPath || '—', mono: true }
 ])
+
+// 模型清单：所有在 configs/*.yaml 的 models 段里声明过的模型（含未启用的）。
+// 是否真的能跑要看「启用」列——改 enabled 之后必须重启感知进程。
+const modelRows = computed(() => (config.value.models || []).map((item) => ({
+  id: item.id,
+  name: item.displayName || item.id,
+  capability: item.capability || '',
+  format: String(item.format || 'pt').toUpperCase(),
+  device: item.device || '—',
+  imgSize: item.imgsz || '—',
+  conf: Number.isFinite(Number(item.conf)) ? Number(item.conf).toFixed(2) : '—',
+  enabled: item.enabled !== false,
+  isDefault: Boolean(item.capability) && item.capability === config.value.defaultCapability,
+  path: item.path || '—'
+})))
 
 // 设备清单：deviceId / 健康 / 数据源 / 最近采样。source=simulator 即未接真机。
 const deviceRows = computed(() => Object.entries(data.value?.devices || {})
@@ -140,6 +153,46 @@ async function refresh() {
             <span :class="{ mono: row.mono }">{{ row.value }}</span>
           </el-descriptions-item>
         </el-descriptions>
+      </section>
+
+      <section class="view-panel">
+        <div class="view-panel__head">
+          <h2>检测模型</h2>
+          <small>来自 configs/*.yaml 的 models 段 · 共 {{ modelRows.length }} 个<span v-if="modelRows.filter(row => row.enabled).length"> · 已启用 {{ modelRows.filter(row => row.enabled).length }} 个</span></small>
+        </div>
+        <el-table :data="modelRows" size="small" border>
+          <template #empty>
+            <el-empty description="配置里没有声明任何模型" :image-size="60" />
+          </template>
+          <el-table-column label="模型" min-width="140">
+            <template #default="{ row }">
+              <span>{{ row.name }}</span>
+              <el-tag v-if="row.isDefault" size="small" effect="plain" class="sim-tag">默认</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="capability" label="能力名" min-width="200">
+            <template #default="{ row }"><span class="mono">{{ row.capability }}</span></template>
+          </el-table-column>
+          <el-table-column label="格式" width="80">
+            <template #default="{ row }">{{ row.format }}</template>
+          </el-table-column>
+          <el-table-column label="推理设备" width="100">
+            <template #default="{ row }"><span class="mono">{{ row.device }}</span></template>
+          </el-table-column>
+          <el-table-column label="输入 / 阈值" width="120">
+            <template #default="{ row }">{{ row.imgSize }} · {{ row.conf }}</template>
+          </el-table-column>
+          <el-table-column label="状态" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" effect="light" :type="row.enabled ? 'success' : 'info'">
+                {{ row.enabled ? '已启用' : '未启用' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="权重路径" min-width="240">
+            <template #default="{ row }"><span class="mono">{{ row.path }}</span></template>
+          </el-table-column>
+        </el-table>
       </section>
 
       <section class="view-panel">

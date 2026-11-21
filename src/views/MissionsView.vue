@@ -655,7 +655,8 @@ async function refresh() {
         <el-form-item label="异常声音检测">
           <el-switch v-model="draft.infer.enabled" />
           <span class="hint-text">
-            能力：{{ draft.infer.capability }}；执行器尚未消费该配置，开启后仅记录在任务定义里
+            能力：{{ draft.infer.capability }}；巡检接口已支持按能力选择模型（models 段需启用），
+            但任务执行器尚未消费该字段
           </span>
         </el-form-item>
 

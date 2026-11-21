@@ -21,6 +21,8 @@ const cameras = ref(Array.from({ length: 8 }, (_, index) => ({ id: 'cam' + Strin
 const selected = ref(['cam01'])
 const form = reactive({ taskName: '实时检测', durationSeconds: 0 })
 const runtime = ref({})
+// 本次任务用哪个模型：空表示交给后端 default_capability。
+const capability = ref('')
 const task = ref({ state: 'idle', cameraIds: [] })
 const busy = ref('')
 const restoring = ref(true)
@@ -37,6 +39,10 @@ const audioTotal = ref(0)
 const liftBusy = ref('')
 const openingFolder = ref(false)
 const active = computed(() => ['starting', 'running', 'stopping'].includes(task.value.state))
+const modelOptions = computed(() => (runtime.value.models || [])
+  .filter((item) => item.enabled !== false && item.capability)
+  .map((item) => ({ value: item.capability, label: item.displayName || item.id })))
+const activeModel = computed(() => modelOptions.value.find((item) => item.value === capability.value) || null)
 const stateLabel = computed(() => ({ idle: '等待启动', starting: '启动中', running: '检测进行中', stopping: '正在收尾（写盘有超时保护）', stopped: '已停止', completed: '已完成', failed: '失败' }[task.value.state] || task.value.state))
 const previewIds = computed(() => active.value ? task.value.cameraIds || [] : [])
 // 后端只在 cameraErrors 里放真实故障（拒绝连接/鉴权失败/路径不存在）；
@@ -290,7 +296,8 @@ async function start() {
   try {
     const value = unwrap(await startInspection({ taskName: form.taskName.trim(), cameraIds: selected.value,
       mode: ({ 1: 'single', 4: 'four', 8: 'eight' }[selected.value.length] || 'custom'),
-      durationSeconds: form.durationSeconds }), {})
+      durationSeconds: form.durationSeconds,
+      capability: capability.value || undefined }), {})
     if (!value.taskRunId) throw new Error('后端未返回任务编号')
     task.value = { state: 'starting', cameraIds: [...selected.value], ...value }
     remember()
@@ -422,8 +429,12 @@ onMounted(async () => {
       selected.value = selected.value.filter(id => rows.some(item => item.id === id))
     }
   } catch { /* 默认八路目录 */ }
-  try { runtime.value = unwrap(await getInspectionConfig({ configType: 'inspection' }), {}) }
-  catch { /* 任务实际配置由后端校验 */ }
+  try {
+    runtime.value = unwrap(await getInspectionConfig({ configType: 'inspection' }), {})
+    // 默认跟随后端 default_capability；失效（未启用/改名）就交回后端默认。
+    const preferred = runtime.value?.defaultCapability || ''
+    capability.value = modelOptions.value.some((item) => item.value === preferred) ? preferred : ''
+  } catch { /* 任务实际配置由后端校验 */ }
   if (disposed) return
   restoring.value = false
   // 先取一次完整状态，再订阅推送：刷新页面后能立刻看到当前进度。
@@ -462,12 +473,30 @@ onBeforeUnmount(() => {
       <el-card shadow="never">
         <template #header><h2>运行配置</h2></template>
         <el-form label-position="top" :disabled="active || restoring">
+          <el-form-item label="检测模型">
+            <el-select
+              v-model="capability"
+              placeholder="使用后端默认模型"
+              style="width: 220px"
+              :disabled="!modelOptions.length"
+            >
+              <el-option
+                v-for="item in modelOptions"
+                :key="item.value"
+                :label="item.label"
+                :value="item.value"
+              />
+            </el-select>
+          </el-form-item>
           <el-form-item label="任务名"><el-input v-model="form.taskName" maxlength="80" show-word-limit /></el-form-item>
           <el-form-item label="运行时长（秒，0 表示持续运行）"><el-input-number v-model="form.durationSeconds" :min="0" :max="86400" /></el-form-item>
         </el-form>
-        <p v-if="runtime.modelPath" class="config-note">
+        <p v-if="activeModel" class="config-note">
+          模型：{{ activeModel.label }} · {{ activeModel.value }}
+        </p>
+        <p v-else-if="runtime.modelPath" class="config-note">
           模型：{{ runtime.modelPath }}<span v-if="runtime.modelDevice"> · 设备 {{ runtime.modelDevice }}</span>
-          <el-tag v-if="runtime.modelPath && runtime.modelEnabled === false" size="small" type="warning" effect="plain">未启用</el-tag>
+          <el-tag v-if="runtime.modelEnabled === false" size="small" type="warning" effect="plain">未启用</el-tag>
         </p>
         <p class="config-note">自动保存至 ./data/cams/日期时间-任务名/</p>
         <div class="controls">
