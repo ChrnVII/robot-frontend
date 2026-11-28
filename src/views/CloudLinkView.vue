@@ -77,6 +77,7 @@ function syncConfigForm(data) {
   const source = data?.config || {}
   const next = {
     server: source.server || '',
+    tenantCode: source.tenantCode || '',
     root: source.root || '',
     name: source.name || '',
     heartbeatInterval: source.heartbeatInterval ?? 15,
@@ -231,7 +232,7 @@ async function removeSlot(slot) {
 async function clearAllCredentials() {
   try {
     await ElMessageBox.confirm(
-      '会删除本机记住的所有云端凭据。这个操作等价于原来的 rm -rf .robot-monitor/agents，删除后需要重新注册。',
+      '会删除本机记住的所有云平台凭据。删除后需要到平台「巡检机器人」页重新签发凭据或重新注册。',
       '清空全部凭据',
       { type: 'error', confirmButtonText: '全部删除', cancelButtonText: '取消' }
     )
@@ -361,7 +362,7 @@ onBeforeUnmount(() => {
       title="注册申请正在等待云端批准"
     >
       <p class="alert-line">pending_id：<code>{{ pending.id }}</code></p>
-      <p class="alert-line">{{ pending.hint || '到云端的「节点」页点批准，或使用服务端命令 approve。' }}</p>
+      <p class="alert-line">{{ pending.hint || '到平台的「巡检机器人」页点批准；批准后这一页会自动转为在线。' }}</p>
       <el-button size="small" :loading="busy === 'cancel-enroll'" @click="cancelEnroll">取消等待</el-button>
     </el-alert>
 
@@ -374,6 +375,7 @@ onBeforeUnmount(() => {
       <div v-else class="facts">
         <div class="fact"><span>状态</span><el-tag :type="stateMeta.type" effect="light">{{ stateMeta.label }}</el-tag></div>
         <div class="fact"><span>云端地址</span><strong>{{ status.server || '未配置' }}</strong></div>
+        <div class="fact"><span>企业编号</span><strong>{{ config.tenantCode || '未配置' }}</strong></div>
         <div class="fact"><span>agent_id</span><strong>{{ status.agentId || '未注册' }}</strong></div>
         <div class="fact"><span>主机名</span><strong>{{ status.hostname || '—' }}</strong></div>
         <div class="fact"><span>共享目录</span><strong class="mono">{{ status.root || '未配置' }}</strong></div>
@@ -388,13 +390,18 @@ onBeforeUnmount(() => {
     <section class="view-panel">
       <div class="view-panel__head">
         <h2>接入配置</h2>
-        <small>保存后由 cloud-agent 写回 TOML 并热应用；换云端会清掉旧 token</small>
+        <small>保存后由 cloud-agent 写回 TOML 并热应用；换平台地址或企业编号会清掉旧 token</small>
       </div>
       <el-form :model="configForm" label-width="140px" class="config-form" :disabled="agentDown">
         <el-row :gutter="18">
           <el-col :xs="24" :md="12">
-            <el-form-item label="云端地址">
-              <el-input v-model="configForm.server" placeholder="https://files.example.com" clearable />
+            <el-form-item label="平台地址">
+              <el-input v-model="configForm.server" placeholder="https://inspection.example.com" clearable />
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :md="12">
+            <el-form-item label="企业编号">
+              <el-input v-model="configForm.tenantCode" placeholder="平台登录时使用的企业编号" clearable />
             </el-form-item>
           </el-col>
           <el-col :xs="24" :md="12">
@@ -462,8 +469,9 @@ onBeforeUnmount(() => {
         </el-button>
       </div>
 
-      <el-table :data="slots" size="small" empty-text="本地还没有任何云端凭据">
-        <el-table-column prop="server" label="云端地址" min-width="220" show-overflow-tooltip />
+      <el-table :data="slots" size="small" empty-text="本地还没有任何云平台凭据">
+        <el-table-column prop="server" label="平台地址" min-width="220" show-overflow-tooltip />
+        <el-table-column prop="tenantCode" label="企业编号" min-width="120" show-overflow-tooltip />
         <el-table-column prop="agentId" label="agent_id" min-width="140" show-overflow-tooltip />
         <el-table-column prop="root" label="注册时目录" min-width="180" show-overflow-tooltip />
         <el-table-column label="当前" width="80">
@@ -543,17 +551,17 @@ onBeforeUnmount(() => {
 
     <el-dialog v-model="credentialDialog.visible" title="手工填写凭据" width="560px">
       <p class="muted dialog-hint">
-        对应云端 <code>robot-monitor-server issue-token</code> 的输出。token 只保存到本机凭据槽（0600），不会写进配置文件。
+        对应平台「巡检机器人」页重新签发凭据后给到的 token。token 只保存到本机凭据槽（0600），不会写进配置文件。
       </p>
       <el-form :model="credentialDialog.form" label-width="110px">
-        <el-form-item label="云端地址" required>
-          <el-input v-model="credentialDialog.form.server" placeholder="https://files.example.com" />
+        <el-form-item label="平台地址" required>
+          <el-input v-model="credentialDialog.form.server" placeholder="https://inspection.example.com" />
         </el-form-item>
         <el-form-item label="token" required>
           <el-input v-model="credentialDialog.form.token" type="password" show-password autocomplete="new-password" />
         </el-form-item>
         <el-form-item label="agent_id">
-          <el-input v-model="credentialDialog.form.agentId" placeholder="issue-token 输出的 agent_id（轮换时需要）" />
+          <el-input v-model="credentialDialog.form.agentId" placeholder="平台返回的节点编号（轮换时需要）" />
         </el-form-item>
         <el-form-item label="共享目录">
           <el-input v-model="credentialDialog.form.root" placeholder="留空沿用当前配置" />
@@ -569,10 +577,13 @@ onBeforeUnmount(() => {
     </el-dialog>
 
     <el-dialog v-model="enrollDialog.visible" title="发起设备注册" width="520px">
-      <p class="muted dialog-hint">云端默认要求人工批准。提交后这一页会显示 pending_id，批准后自动转为在线。</p>
+      <p class="muted dialog-hint">
+        平台默认要求人工批准。提交后这一页会显示 pending_id，到「巡检机器人」页批准后自动转为在线。
+        企业编号取「接入配置」里填的值，没填会直接被本地拦下。
+      </p>
       <el-form :model="enrollDialog.form" label-width="110px">
-        <el-form-item label="云端地址" required>
-          <el-input v-model="enrollDialog.form.server" placeholder="https://files.example.com" />
+        <el-form-item label="平台地址" required>
+          <el-input v-model="enrollDialog.form.server" placeholder="https://inspection.example.com" />
         </el-form-item>
         <el-form-item label="共享目录" required>
           <el-input v-model="enrollDialog.form.root" placeholder="任意绝对路径，只读" />
