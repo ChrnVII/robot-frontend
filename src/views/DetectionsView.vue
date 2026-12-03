@@ -1,12 +1,13 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { FolderOpened, Microphone, VideoPlay, VideoPause, Top, Bottom } from '@element-plus/icons-vue'
+import { Camera, FolderOpened, Microphone, VideoPlay, VideoPause, Top, Bottom } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import InspectionPreview from '@/components/InspectionPreview.vue'
+import SnapshotStrip from '@/components/SnapshotStrip.vue'
 import { listCameras } from '@/api/cameras'
 import { unwrap, apiErrorMessage } from '@/api/envelope'
-import { captureMedia, getInspectionConfig, getInspectionStatus, getInspectionStatusUrl,
+import { captureMedia, captureSnapshots, getInspectionConfig, getInspectionStatus, getInspectionStatusUrl,
   startInspection, stopInspection, moveInspectionLift, stopInspectionLift,
   openInspectionFolder } from '@/api/inspection'
 import { listMediaAssets, loadAudioUrl, downloadMediaAsset } from '@/api/media'
@@ -38,7 +39,20 @@ const audioRef = ref(null)  // <audio> 元素
 const audioTotal = ref(0)
 const liftBusy = ref('')
 const openingFolder = ref(false)
+// 快门：一次抓拍一批图，不做连拍（取证用途，避免误触刷出一堆文件）。
+const shutterBusy = ref(false)
+const shutterProgress = ref({ done: 0, total: 0 })
+// 本次会话的抓拍批次（最新在前）。刷新页面不重放历史：图仍在媒体库里，
+// 页面没必要每次进来都拉一堆 blob。
+const snapshots = ref([])
+const SNAPSHOT_KEEP = 5
 const active = computed(() => ['starting', 'running', 'stopping'].includes(task.value.state))
+// 快门目标：检测中拍任务实际开启的路（跳过已停用的），否则拍勾选的路。
+const shutterTargets = computed(() => {
+  if (!active.value) return [...selected.value]
+  const disabled = task.value.cameraDisabled || {}
+  return (task.value.cameraIds || []).filter((id) => !disabled[id])
+})
 const modelOptions = computed(() => (runtime.value.models || [])
   .filter((item) => item.enabled !== false && item.capability)
   .map((item) => ({ value: item.capability, label: item.displayName || item.id })))
@@ -324,6 +338,85 @@ function evidenceRunId() {
   }
   return standaloneRunId.value
 }
+// 快门：把当前目标相机各抓一张主码流 JPEG（后端 /media/captures，mediaType=image）。
+// 逐路成败单独汇总——一路相机离线不该让整次快门失败。
+async function shoot() {
+  if (shutterBusy.value || restoring.value) return
+  const targets = shutterTargets.value
+  if (!targets.length) {
+    ElMessage.warning(active.value ? '当前没有可用的摄像头' : '请先勾选要抓拍的摄像头')
+    return
+  }
+  shutterBusy.value = true
+  shutterProgress.value = { done: 0, total: targets.length }
+  try {
+    const { ok, failed } = await captureSnapshots({
+      taskRunId: evidenceRunId(),
+      cameraIds: targets,
+      onProgress: (done, total) => { shutterProgress.value = { done, total } }
+    })
+    const items = ok
+      .map(({ cameraId, asset }) => ({
+        cameraId,
+        assetId: asset?.assetId,
+        capturedAt: asset?.capturedAt,
+        sizeBytes: asset?.sizeBytes
+      }))
+      .filter((item) => item.assetId)
+    if (items.length) {
+      snapshots.value = [{
+        id: `snapshot-${Date.now()}`,
+        at: items[0].capturedAt || new Date().toISOString(),
+        items,
+        failed
+      }, ...snapshots.value].slice(0, SNAPSHOT_KEEP)
+    }
+    if (!failed.length) {
+      ElMessage.success(`${items.length} 路抓拍完成`)
+    } else if (items.length) {
+      ElMessage.warning(`${items.length} 路成功，${failed.length} 路失败：${failed.map((item) => item.cameraId).join('、')}`)
+    } else {
+      const first = failed[0]
+      ElMessage.error(`抓拍失败：${first.cameraId} ${first.message}${failed.length > 1 ? ` 等 ${failed.length} 路` : ''}`)
+    }
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, '抓拍失败'))
+  } finally {
+    shutterBusy.value = false
+  }
+}
+/* ------------------------------ 快门快捷键 ------------------------------ */
+// 回车触发快门，但只在"焦点不在输入框、也不在任何按钮/链接上"时生效：
+// 输入框里回车是提交/换行，按钮上回车是激活该按钮，都不能被快门抢走。
+function isTypingTarget(target) {
+  if (!target || typeof target.closest !== 'function') return false
+  if (target.isContentEditable) return true
+  return Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'))
+}
+function isActionTarget(target) {
+  if (!target || typeof target.closest !== 'function') return false
+  return Boolean(target.closest('button, a, [role="button"], [role="menuitem"], [role="option"], [role="switch"]'))
+}
+// el-dialog / 图片预览关闭后 overlay 仍在 DOM 里（v-show），必须看计算样式。
+function hasOpenOverlay() {
+  return [...document.querySelectorAll('.el-overlay, .el-image-viewer__wrapper')].some((element) => {
+    const style = window.getComputedStyle(element)
+    return style.display !== 'none' && style.visibility !== 'hidden'
+  })
+}
+function onShutterKey(event) {
+  if (event.key !== 'Enter' || event.repeat) return      // 长按不连拍
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+  if (isTypingTarget(event.target) || isActionTarget(event.target)) return
+  if (shutterBusy.value || hasOpenOverlay()) return
+  event.preventDefault()
+  shoot()
+}
+// 鼠标点完把焦点还给页面：否则焦点留在按钮上，之后按回车会被「按钮聚焦不抢」规则挡掉。
+function onShutterClick(event) {
+  event?.currentTarget?.blur?.()
+  shoot()
+}
 async function captureAudio() {
   audioBusy.value = true
   try {
@@ -412,6 +505,7 @@ watch(active, (value, previous) => {
 })
 
 onMounted(async () => {
+  window.addEventListener('keydown', onShutterKey)
   try {
     const saved = JSON.parse(localStorage.getItem(SELECTION_KEY) || 'null')
     if (Array.isArray(saved) && saved.length) selected.value = saved
@@ -442,6 +536,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  window.removeEventListener('keydown', onShutterKey)
   stopStatusChannel()
   if (audioUrl.value) URL.revokeObjectURL(audioUrl.value)
 })
@@ -536,13 +631,36 @@ onBeforeUnmount(() => {
     </el-card>
     <el-card shadow="never" class="results-card">
       <template #header>
-        <div class="results-header"><h2>检测结果</h2><el-button :icon="FolderOpened" :loading="openingFolder" :disabled="!task.taskRunId" @click="openResults">打开检测结果</el-button></div>
+        <div class="results-header">
+          <h2>检测结果</h2>
+          <div class="results-actions">
+            <el-button
+              type="primary"
+              :icon="Camera"
+              :loading="shutterBusy"
+              :disabled="restoring || !shutterTargets.length"
+              @click="onShutterClick"
+            >{{ shutterBusy ? `抓拍中 ${shutterProgress.done}/${shutterProgress.total}` : '拍照' }}</el-button>
+            <el-button :icon="FolderOpened" :loading="openingFolder" :disabled="!task.taskRunId" @click="openResults">打开检测结果</el-button>
+          </div>
+        </div>
       </template>
+      <p class="config-note">
+        快门目标：{{ shutterTargets.join('、') || '无' }}（{{ active ? '检测中实际开启的路' : '勾选的路' }}）
+        · 焦点不在输入框或按钮上时，按回车也可触发
+      </p>
       <p v-if="rateHint" class="config-note">{{ rateHint }}</p>
       <div v-if="previewIds.length" class="preview-grid" :class="{ single: previewIds.length === 1, eight: previewIds.length > 4 }">
         <InspectionPreview v-for="id in previewIds" :key="task.taskRunId + ':' + id" :task-run-id="task.taskRunId" :camera-id="id" />
       </div>
       <el-empty v-else :description="task.taskRunId ? '任务已结束，可打开本次任务文件夹查看录像与检测记录' : '启动检测后显示实时视频预览'" />
+      <div v-if="snapshots.length" class="snapshot-section">
+        <div class="results-header">
+          <h3>最近抓拍</h3>
+          <span class="config-note">已归档到媒体库（media_assets，mediaType=image）</span>
+        </div>
+        <SnapshotStrip :batches="snapshots" />
+      </div>
     </el-card>
     <el-dialog v-model="audioVisible" title="录音记录" width="min(720px, 94vw)">
       <el-alert v-if="audioError" :title="audioError" type="error" :closable="false" />
@@ -575,9 +693,13 @@ onBeforeUnmount(() => {
 <style scoped>
 .detection-page { display: flex; flex-direction: column; gap: 20px; }
 h2 { margin: 0; font-size: 17px; font-weight: 600; }
+h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .setup-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 20px; }
 .selection-actions, .controls, .results-header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .results-header { justify-content: space-between; }
+.results-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.results-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.snapshot-section { display: flex; flex-direction: column; gap: 10px; margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--el-border-color-lighter); }
 .selection-actions { margin-bottom: 18px; }
 .selection-actions span, .config-note { color: var(--el-text-color-secondary); font-size: 13px; overflow-wrap: anywhere; }
 .camera-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 24px; }

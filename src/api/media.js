@@ -31,6 +31,12 @@ export async function loadAudioUrl(assetId) {
   return URL.createObjectURL(blob)
 }
 
+/** 取一张图片的可显示 URL（object URL，调用方负责 revoke）。 */
+export async function loadImageUrl(assetId) {
+  const blob = await fetchAssetBlob(assetId)
+  return URL.createObjectURL(blob)
+}
+
 /** 触发浏览器下载指定资产（文件名取资产元数据的 fileName）。 */
 export async function downloadMediaAsset(assetId) {
   const value = unwrap(await getMediaAsset(assetId), {})

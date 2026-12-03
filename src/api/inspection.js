@@ -1,5 +1,5 @@
 import request from '@/utils/request'
-import { createId, unwrap } from './envelope'
+import { createId, unwrap, apiErrorMessage } from './envelope'
 
 // 后端统一返回 { code, message, data, traceId, timestamp }，解包统一走 envelope 的工具。
 
@@ -66,6 +66,44 @@ export function captureMedia(data) {
     // 录音默认 10 秒 + 编码/落库，必须放宽前端默认的 10s 超时。
     timeout: 60000
   })
+}
+
+/**
+ * 快门：对一组相机各抓一张主码流 JPEG。
+ *
+ * 后端没有批量抓拍接口，这里按 cameraIds 逐路调 /media/captures —— 一路失败
+ * 不影响其它路，返回 { ok, failed } 由页面决定提示文案。
+ * 分批（默认 4 路）是因为抓图与检测推理在同一个 inspection-worker 进程里，
+ * 8 路同时建连解码会瞬时抢满 CPU；分批能压平峰值。
+ *
+ * onProgress(done, total) 用于按钮上的「抓拍中 x/y」。
+ */
+export async function captureSnapshots({
+  taskRunId,
+  cameraIds,
+  waypointId = 'inspection-snapshot',
+  batchSize = 4,
+  onProgress
+}) {
+  const ids = [...new Set((cameraIds || []).filter(Boolean))]
+  const ok = []
+  const failed = []
+  for (let start = 0; start < ids.length; start += batchSize) {
+    const batch = ids.slice(start, start + batchSize)
+    const results = await Promise.allSettled(batch.map((cameraId) => captureMedia({
+      taskRunId,
+      waypointId,
+      deviceId: cameraId,
+      mediaType: 'image'
+    })))
+    results.forEach((result, offset) => {
+      const cameraId = batch[offset]
+      if (result.status === 'fulfilled') ok.push({ cameraId, asset: unwrap(result.value, {}) })
+      else failed.push({ cameraId, message: apiErrorMessage(result.reason, '抓图失败') })
+    })
+    onProgress?.(Math.min(start + batchSize, ids.length), ids.length)
+  }
+  return { ok, failed }
 }
 
 /** 运行配置：虚拟环境、模型权重、配置文件和结果目录由后端配置接口提供。 */
