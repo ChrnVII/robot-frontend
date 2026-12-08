@@ -26,28 +26,32 @@ const routes = [
     component: () => import('../views/ParametersView.vue')
   },
   {
-    path: '/lift', // 升降控制
-    name: 'lift',
-    meta: { title: '升降控制' },
-    component: () => import('../views/LiftView.vue')
-  },
-  {
-    path: '/tasks', // 任务管理（采集会话版，走 /api/v1/missions）
+    path: '/tasks', // 任务枢纽：任务管理 / 默认任务 / 运行数据
     name: 'tasks',
-    meta: { title: '任务管理' },
-    component: () => import('../views/MissionsView.vue')
+    meta: { title: '任务' },
+    component: () => import('../views/TaskHubView.vue')
   },
   {
-    path: '/map', // 地图站点
+    path: '/devices', // 设备枢纽：升降 / 移动底盘
+    name: 'devices',
+    meta: { title: '设备' },
+    component: () => import('../views/DeviceHubView.vue')
+  },
+  {
+    path: '/settings', // 运维枢纽：运行环境 / 地图站点 / 云端接入
+    name: 'settings',
+    meta: { title: '设置' },
+    component: () => import('../views/SettingsHubView.vue')
+  },
+  {
+    path: '/map', // 地图站点（旧入口，已并入设置）
     name: 'map',
-    meta: { title: '地图站点' },
-    component: () => import('../views/MapView.vue')
+    redirect: (to) => ({ path: '/settings', query: { ...to.query, tab: 'map' } })
   },
   {
-    path: '/agv', // 移动底盘
+    path: '/agv', // 移动底盘（旧入口，已并入设备）
     name: 'agv',
-    meta: { title: '移动底盘' },
-    component: () => import('../views/AgvView.vue')
+    redirect: (to) => ({ path: '/devices', query: { ...to.query, tab: 'agv' } })
   },
   {
     path: '/track', // 底盘循迹（独立后端）
@@ -56,10 +60,9 @@ const routes = [
     component: () => import('../views/track.vue')
   },
   {
-    path: '/runs', // 运行数据
+    path: '/runs', // 运行数据（旧入口，已并入任务）
     name: 'runs',
-    meta: { title: '运行数据' },
-    component: () => import('../views/RunsView.vue')
+    redirect: (to) => ({ path: '/tasks', query: { ...to.query, tab: 'runs' } })
   },
   {
     path: '/alerts', // 告警数据
@@ -68,10 +71,9 @@ const routes = [
     component: () => import('../views/AlertsView.vue')
   },
   {
-    path: '/task-tmpl', // 默认任务
+    path: '/task-tmpl', // 默认任务（旧入口，已并入任务）
     name: 'taskTemplates',
-    meta: { title: '默认任务' },
-    component: () => import('../views/TaskTmplView.vue')
+    redirect: (to) => ({ path: '/tasks', query: { ...to.query, tab: 'templates' } })
   },
   {
     path: '/cam', // 球形摄像
@@ -86,10 +88,19 @@ const routes = [
     component: () => import('../views/DetectionsView.vue')
   },
   {
-    path: '/cloud-link', // 云端接入（cloud-agent 的状态与全部人工操作）
+    path: '/cloud-link', // 云端接入（旧入口，已并入设置）
     name: 'cloud-link',
-    meta: { title: '云端接入' },
-    component: () => import('../views/CloudLinkView.vue')
+    redirect: (to) => ({ path: '/settings', query: { ...to.query, tab: 'cloud' } })
+  },
+  {
+    path: '/params', // 运行环境（旧入口，已并入设置）
+    name: 'parameters',
+    redirect: (to) => ({ path: '/settings', query: { ...to.query, tab: 'env' } })
+  },
+  {
+    path: '/lift', // 升降控制（旧入口，已并入设备）
+    name: 'lift',
+    redirect: (to) => ({ path: '/devices', query: { ...to.query, tab: 'lift' } })
   },
   {
     path: '/:pathMatch(.*)*',

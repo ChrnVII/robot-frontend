@@ -85,7 +85,15 @@ export function getEnvironmentState(params) {
 function websocketUrl(path = '') {
   const configured = import.meta.env.VITE_SERVER_URL || (typeof window !== 'undefined' ? window.location.origin : '')
   const base = String(configured).replace(/\/$/, '').replace(/^http/, 'ws')
-  return `${base}${path.startsWith('/') ? path : `/${path}`}`
+  const target = `${base}${path.startsWith('/') ? path : `/${path}`}`
+  // WebSocket 带不了 Authorization 头，鉴权开启时只能走查询参数（与巡检预览一致）。
+  let token = ''
+  try {
+    token = localStorage.getItem('access_token') || ''
+  } catch {
+    /* 隐私模式忽略：不带令牌，后端 auth 关闭时仍然可用 */
+  }
+  return token ? `${target}${target.includes('?') ? '&' : '?'}accessToken=${encodeURIComponent(token)}` : target
 }
 
 function openStream(path, onMessage, handlers = {}) {

@@ -182,7 +182,7 @@ async function refresh() {
           <el-table-column label="输入 / 阈值" width="120">
             <template #default="{ row }">{{ row.imgSize }} · {{ row.conf }}</template>
           </el-table-column>
-          <el-table-column label="状态" width="90">
+          <el-table-column label="状态" width="110">
             <template #default="{ row }">
               <el-tag size="small" effect="light" :type="row.enabled ? 'success' : 'info'">
                 {{ row.enabled ? '已启用' : '未启用' }}

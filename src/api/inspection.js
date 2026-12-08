@@ -132,6 +132,23 @@ export function inspectionFileUrl(taskRunId, path) {
 }
 
 /**
+ * 取某一路的「最新一帧」并转成可显示的 object URL。
+ *
+ * `<img src>` 带不上 Authorization，所以先走 axios 拿 blob 再交给图片。
+ * 调用方负责 revokeObjectURL（FrameWall 在换帧与卸载时释放）。
+ */
+export async function fetchInspectionFrameUrl(taskRunId, cameraId) {
+  const response = await request({
+    url: `/api/v1/inspections/${encodeURIComponent(taskRunId)}/cameras/${encodeURIComponent(cameraId)}/frame`,
+    method: 'get',
+    responseType: 'blob',
+    // 帧图很小，但别让默认 10s 超时把慢响应算成失败
+    timeout: 15000
+  })
+  return URL.createObjectURL(response.data)
+}
+
+/**
  * 以 Blob 方式取任务产物。
  * 生产开启鉴权后 `<video src>`/`<a href>` 带不上 Authorization 头，必须走 axios。
  */

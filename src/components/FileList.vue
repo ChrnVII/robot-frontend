@@ -41,7 +41,7 @@ const rows = computed(() => (props.files || []).map((file) => ({
 <template>
   <div class="file-list">
     <el-table :data="rows" size="small" border :empty-text="emptyText" v-loading="loading">
-      <el-table-column label="文件" min-width="240">
+      <el-table-column label="文件" min-width="220">
         <template #default="{ row }">
           <span class="mono">{{ row.path || row.name }}</span>
         </template>
@@ -54,7 +54,7 @@ const rows = computed(() => (props.files || []).map((file) => ({
       <el-table-column label="大小" width="110">
         <template #default="{ row }">{{ row.sizeText }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="110" fixed="right">
+      <el-table-column label="操作" width="140" fixed="right">
         <template #default="{ row }">
           <el-button
             text

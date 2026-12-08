@@ -5,10 +5,12 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterView } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { Refresh } from '@element-plus/icons-vue'
 import AppSidebar from '@/components/AppSidebar.vue'
 import { usePlatformStatus } from '@/composables/usePlatformStatus'
 import { useActiveInspection } from '@/composables/useActiveInspection'
+import { useStateStreamStatus } from '@/composables/useStateStreamStatus'
 import { getRobotState } from '@/api/telemetry'
 import { emergencyStop, resetEmergency } from '@/api/safety'
 import { unwrap } from '@/api/envelope'
@@ -19,6 +21,10 @@ const platform = usePlatformStatus()
 // 放在这里而不是各页面各查一次，避免检测页/采集页各写一套而状态不一致。
 const activeInspection = useActiveInspection()
 const activeTask = computed(() => activeInspection.task.value)
+
+// 状态推送是否还活着：断了要让人看见，否则"数据不跳"会被当成机器人卡住。
+const stateStream = useStateStreamStatus()
+const streamDegraded = stateStream.degraded
 
 /* ------------------------------ 全局急停 ------------------------------ */
 // 急停是锁存语义：触发后 robot-core 会一直拒绝升降/底盘/任务命令，必须显式复位。
@@ -126,11 +132,13 @@ onMounted(() => {
   platform.start()
   startEstopPolling()
   activeInspection.start()
+  stateStream.start()
 })
 
 onBeforeUnmount(() => {
   if (estopTimer) window.clearInterval(estopTimer)
   estopTimer = null
+  stateStream.stop()
 })
 
 async function retry() {
@@ -147,7 +155,11 @@ async function retry() {
 </script>
 
 <template>
-  <div class="app-shell">
+  <!-- locale 必须显式下发：不传时 Element Plus 走 en-US，
+       分页条会渲染成 "Total 12 / Go to"，与全站中文界面割裂。
+       全量注册已改成按需引入，所以语言包挂在这里而不是 main.js 的 app.use。 -->
+  <el-config-provider :locale="zhCn">
+    <div class="app-shell">
     <AppSidebar
       :status="platform.status"
       :status-text="platform.statusText"
@@ -178,6 +190,13 @@ async function retry() {
         <el-button v-else size="small" type="primary" plain :icon="Refresh" @click="retry">重新检测</el-button>
       </div>
 
+      <!-- 推送断了但后端还活着：页面会退回轮询，数据仍在刷新，只是不再"实时"。
+           不说的话现场会把"几秒不跳"误判成机器人卡住。 -->
+      <div v-if="streamDegraded" class="stream-banner" role="status">
+        <span class="stream-banner__dot" aria-hidden="true" />
+        <span class="stream-banner__text">实时推送已断开，已退回轮询（数据仍会自动刷新，稍后自动重连）</span>
+      </div>
+
       <main class="page-content">
         <RouterView v-slot="{ Component, route }">
           <transition name="route-fade" mode="out-in">
@@ -186,7 +205,8 @@ async function retry() {
         </RouterView>
       </main>
     </section>
-  </div>
+    </div>
+  </el-config-provider>
 </template>
 
 <style scoped>
@@ -216,6 +236,25 @@ async function retry() {
 }
 
 /* 离线条常驻在内容顶部：比只在侧栏点一个小红点更容易被注意到 */
+/* 推送断开：琥珀色，比"后端离线"轻——页面还能用，只是不再实时 */
+.stream-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  background: rgb(214 145 69 / 8%);
+  border-bottom: 1px solid rgb(214 145 69 / 22%);
+  color: var(--app-warning, #b26a00);
+  font-size: 12px;
+}
+
+.stream-banner__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .offline-banner {
   display: flex;
   align-items: center;

@@ -765,12 +765,12 @@ async function refresh() {
             <el-table-column prop="taskRunId" label="运行 ID" min-width="170">
               <template #default="{ row }"><span class="mono">{{ row.taskRunId }}</span></template>
             </el-table-column>
-            <el-table-column label="状态" width="88">
+            <el-table-column label="状态" width="110">
               <template #default="{ row }">
                 <el-tag :type="runStateType(row.state)" size="small">{{ runStateText(row.state) }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="进度" width="150">
+            <el-table-column label="进度" width="160">
               <template #default="{ row }">
                 <div v-if="isRunning(row)" class="run-progress">
                   <el-progress
@@ -793,7 +793,7 @@ async function refresh() {
             <el-table-column label="结束" width="150">
               <template #default="{ row }">{{ formatTime(row.finishedAt) }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="90">
+            <el-table-column label="操作" width="140">
               <template #default="{ row }">
                 <el-button
                   v-if="isRunning(row)"
@@ -827,7 +827,7 @@ async function refresh() {
                 <el-tag :type="alertTagType(row.severity)" size="small">{{ alertLabel(row.severity) }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="message" label="内容" min-width="260" />
+            <el-table-column prop="message" label="内容" min-width="240" />
             <el-table-column label="时间" width="170">
               <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
             </el-table-column>
@@ -837,10 +837,10 @@ async function refresh() {
           <template v-if="artifacts && artifacts.exists">
             <p class="artifact-path mono">{{ artifacts.directory }}</p>
             <el-table :data="artifacts.files" size="small" border>
-              <el-table-column prop="path" label="文件" min-width="230">
+              <el-table-column prop="path" label="文件" min-width="220">
                 <template #default="{ row }"><span class="mono">{{ row.path }}</span></template>
               </el-table-column>
-              <el-table-column label="大小" width="95">
+              <el-table-column label="大小" width="110">
                 <template #default="{ row }">{{ formatBytes(row.size) }}</template>
               </el-table-column>
               <el-table-column label="操作" width="250">

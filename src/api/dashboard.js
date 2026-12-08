@@ -6,20 +6,20 @@ import { getRobotState, robotStateToTelemetry } from './telemetry'
 import { fetchMissionsPage } from './missions'
 import { listAlerts } from './alerts'
 
-/** 首页功能模块入口，App 侧边栏与首页卡片共用同一份定义。 */
+/** 首页功能模块入口，App 侧边栏与首页卡片共用同一份定义。
+ *
+ *  导航按「作业 / 设备 / 数据 / 运维」四组收敛到 9 项：
+ *  升降与底盘并进「设备」，任务管理/默认任务/运行数据并进「任务」，
+ *  运行环境/地图/云端并进「设置」。旧路径仍由 router 重定向到对应 tab。
+ */
 export const DASHBOARD_MODULES = [
-  { key: 'detect', path: '/detect', label: '智能检测', description: '模型、摄像头与结果管理' },
+  { key: 'detect', path: '/detect', label: '智能检测', description: '取帧检测，只出结果图' },
   { key: 'capture', path: '/capture', label: '手动采集', description: '推着走随手录，存到本机' },
-  { key: 'tasks', path: '/tasks', label: '任务管理', description: '巡检采集会话与启停' },
   { key: 'cam', path: '/cam', label: '球形摄像', description: '实时画面与云台控制' },
-  { key: 'lift', path: '/lift', label: '升降控制', description: '高度与限位控制' },
-  { key: 'agv', path: '/agv', label: '移动底盘', description: '遥测与底盘控制' },
-  { key: 'map', path: '/map', label: '地图站点', description: '站点与动作配置' },
-  { key: 'params', path: '/params', label: '运行环境', description: '模式、模型与设备清单' },
-  { key: 'runs', path: '/runs', label: '运行数据', description: '任务执行记录' },
+  { key: 'devices', path: '/devices', label: '设备', description: '升降与移动底盘' },
+  { key: 'tasks', path: '/tasks', label: '任务', description: '任务管理、模板与运行数据' },
   { key: 'alerts', path: '/alerts', label: '告警数据', description: '异常事件处置' },
-  { key: 'task-tmpl', path: '/task-tmpl', label: '默认任务', description: '路线模板维护' },
-  { key: 'cloud', path: '/cloud-link', label: '云端接入', description: '连接、注册与凭据' }
+  { key: 'settings', path: '/settings', label: '设置', description: '运行环境、地图与云端' }
 ]
 
 export async function loadDashboard() {

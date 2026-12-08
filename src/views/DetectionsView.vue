@@ -1,16 +1,16 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Camera, FolderOpened, Microphone, VideoPlay, VideoPause, Top, Bottom } from '@element-plus/icons-vue'
+import { Camera, FolderOpened, Microphone, VideoPlay, VideoPause } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
-import InspectionPreview from '@/components/InspectionPreview.vue'
-import SnapshotStrip from '@/components/SnapshotStrip.vue'
+import CameraPicker from '@/components/CameraPicker.vue'
+import FrameWall from '@/components/FrameWall.vue'
 import { listCameras } from '@/api/cameras'
 import { unwrap, apiErrorMessage } from '@/api/envelope'
-import { captureMedia, captureSnapshots, getInspectionConfig, getInspectionStatus, getInspectionStatusUrl,
-  startInspection, stopInspection, moveInspectionLift, stopInspectionLift,
-  openInspectionFolder } from '@/api/inspection'
-import { listMediaAssets, loadAudioUrl, downloadMediaAsset } from '@/api/media'
+import { captureMedia, captureSnapshots, getInspectionStatus, getInspectionStatusUrl,
+  startInspection, stopInspection, openInspectionFolder } from '@/api/inspection'
+import { listMediaAssets, loadAudioUrl, loadImageUrl, downloadMediaAsset } from '@/api/media'
+import { useModelCatalog } from '@/composables/useModelCatalog'
 import { openLocalFolder } from '@/utils/localFolder'
 
 // 与后端冻结参数一致（44.1kHz / 单声道 / 10 秒）：前端只负责触发，不下发参数覆盖。
@@ -21,7 +21,8 @@ const SELECTION_KEY = 'inspection-robot.selected-cameras'
 const cameras = ref(Array.from({ length: 8 }, (_, index) => ({ id: 'cam' + String(index + 1).padStart(2, '0'), label: '摄像头 ' + (index + 1) })))
 const selected = ref(['cam01'])
 const form = reactive({ taskName: '实时检测', durationSeconds: 0 })
-const runtime = ref({})
+// 模型目录与默认值统一走 useModelCatalog（采集页共用同一份语义）。
+const { runtime, options: modelOptions, defaultCapability, labelOf, load: loadCatalog } = useModelCatalog()
 // 本次任务用哪个模型：空表示交给后端 default_capability。
 const capability = ref('')
 const task = ref({ state: 'idle', cameraIds: [] })
@@ -37,15 +38,16 @@ const audioPlaying = ref('') // 正在加载/播放的 assetId
 const audioUrl = ref('')    // 当前 <audio> 的 object URL
 const audioRef = ref(null)  // <audio> 元素
 const audioTotal = ref(0)
-const liftBusy = ref('')
 const openingFolder = ref(false)
+// 结果图：frames 模式只存「有变化」的帧，入库后按 taskRunId 从媒体库查。
+// interval 档默认不入库，这里会是空的——空态文案要区分，别让人以为功能坏了。
+const resultImages = ref([])
+const resultLoading = ref(false)
+const resultError = ref('')
+const RESULT_LIMIT = 12
 // 快门：一次抓拍一批图，不做连拍（取证用途，避免误触刷出一堆文件）。
 const shutterBusy = ref(false)
 const shutterProgress = ref({ done: 0, total: 0 })
-// 本次会话的抓拍批次（最新在前）。刷新页面不重放历史：图仍在媒体库里，
-// 页面没必要每次进来都拉一堆 blob。
-const snapshots = ref([])
-const SNAPSHOT_KEEP = 5
 const active = computed(() => ['starting', 'running', 'stopping'].includes(task.value.state))
 // 快门目标：检测中拍任务实际开启的路（跳过已停用的），否则拍勾选的路。
 const shutterTargets = computed(() => {
@@ -53,10 +55,13 @@ const shutterTargets = computed(() => {
   const disabled = task.value.cameraDisabled || {}
   return (task.value.cameraIds || []).filter((id) => !disabled[id])
 })
-const modelOptions = computed(() => (runtime.value.models || [])
-  .filter((item) => item.enabled !== false && item.capability)
-  .map((item) => ({ value: item.capability, label: item.displayName || item.id })))
-const activeModel = computed(() => modelOptions.value.find((item) => item.value === capability.value) || null)
+const activeModel = computed(() => (capability.value ? { value: capability.value, label: labelOf(capability.value) } : null))
+// 相机目录 → CameraPicker 的选项形状（value/label/host）。
+const cameraOptions = computed(() => cameras.value.map((item) => ({
+  value: item.id,
+  label: item.label || item.id,
+  host: item.host || ''
+})))
 const stateLabel = computed(() => ({ idle: '等待启动', starting: '启动中', running: '检测进行中', stopping: '正在收尾（写盘有超时保护）', stopped: '已停止', completed: '已完成', failed: '失败' }[task.value.state] || task.value.state))
 const previewIds = computed(() => active.value ? task.value.cameraIds || [] : [])
 // 后端只在 cameraErrors 里放真实故障（拒绝连接/鉴权失败/路径不存在）；
@@ -99,19 +104,15 @@ const cameraRows = computed(() => {
   const disabled = task.value.cameraDisabled || {}
   return Object.entries(stats).map(([cameraId, item]) => {
     const sub = item.sub || {}
-    const main = item.main || {}
     const rate = cameraRates.value[cameraId] || {}
     return {
       cameraId,
       state: disabled[cameraId] ? 'down' : (item.state || 'waiting'),
       processed: Number(item.processed) || 0,
+      images: Number(item.images) || 0,
       detectFps: rate.detectFps || 0,
-      decodeFps: rate.decodeFps || 0,
       dropped: Number(item.overwrittenFrames) || 0,
-      stale: Number(item.staleFrames) || 0,
       decodeErrors: Number(sub.decodeErrors) || 0,
-      packets: Number(main.packets) || 0,
-      sessions: Number(main.sessions) || 0,
       note: disabled[cameraId] || ''
     }
   })
@@ -125,7 +126,7 @@ const cameraStateMeta = state => ({
 const rateHint = computed(() => {
   const capture = Number(task.value.captureFps) || 0
   if (!capture) return ''
-  return `每路检测 ${capture}fps（按路数自动分档，录像与预览始终按源帧率）`
+  return `每路检测 ${capture}fps（按路数自动分档）；帧墙跟随检测节拍刷新，不额外解码视频`
 })
 // 状态同步：优先用 /ws/inspections/{id} 推送（同一份 status），
 // 只有推送连不上或反复断开时才退回 2s 轮询，避免推送抖动时丢掉状态更新。
@@ -301,7 +302,6 @@ function stopStatusChannel() {
   if (statusRetryTimer) { window.clearTimeout(statusRetryTimer); statusRetryTimer = null }
   if (statusWatchdog) { window.clearInterval(statusWatchdog); statusWatchdog = null }
 }
-function chooseCount(count) { selected.value = cameras.value.slice(0, count).map(item => item.id) }
 async function start() {
   if (active.value || busy.value || restoring.value) return
   if (!selected.value.length || selected.value.length > 8) return ElMessage.warning('请选择 1 至 8 路摄像头')
@@ -311,6 +311,8 @@ async function start() {
     const value = unwrap(await startInspection({ taskName: form.taskName.trim(), cameraIds: selected.value,
       mode: ({ 1: 'single', 4: 'four', 8: 'eight' }[selected.value.length] || 'custom'),
       durationSeconds: form.durationSeconds,
+      // 检测只取帧：不录像、不向浏览器推视频流，结果只落结果图。
+      pipeline: 'frames',
       capability: capability.value || undefined }), {})
     if (!value.taskRunId) throw new Error('后端未返回任务编号')
     task.value = { state: 'starting', cameraIds: [...selected.value], ...value }
@@ -363,18 +365,9 @@ async function shoot() {
         sizeBytes: asset?.sizeBytes
       }))
       .filter((item) => item.assetId)
-    if (items.length) {
-      snapshots.value = [{
-        id: `snapshot-${Date.now()}`,
-        at: items[0].capturedAt || new Date().toISOString(),
-        items,
-        failed
-      }, ...snapshots.value].slice(0, SNAPSHOT_KEEP)
-    }
     if (!failed.length) {
       ElMessage.success(`${items.length} 路抓拍完成`)
-    } else if (items.length) {
-      ElMessage.warning(`${items.length} 路成功，${failed.length} 路失败：${failed.map((item) => item.cameraId).join('、')}`)
+    } else if (items.length) {      ElMessage.warning(`${items.length} 路成功，${failed.length} 路失败：${failed.map((item) => item.cameraId).join('、')}`)
     } else {
       const first = failed[0]
       ElMessage.error(`抓拍失败：${first.cameraId} ${first.message}${failed.length > 1 ? ` 等 ${failed.length} 路` : ''}`)
@@ -383,6 +376,8 @@ async function shoot() {
     ElMessage.error(apiErrorMessage(error, '抓拍失败'))
   } finally {
     shutterBusy.value = false
+    // 手动抓拍也写 media_assets，和自动结果图同一条流，统一刷新一次。
+    loadResults()
   }
 }
 /* ------------------------------ 快门快捷键 ------------------------------ */
@@ -465,15 +460,57 @@ function qualityTag(state) {
 function qualityLabel(state) {
   return { valid: '正常', degraded: '电平异常', invalid: '无效' }[state] || state
 }
-async function lift(action) {
-  // 「急停」走的是急停通道（inspection.js: stopInspectionLift → POST /emergency-stop），
-  // 会同时停底盘与升降并进入锁存态，需要复位才能重新动作。
-  // 不加二次确认：急停本身就是现场处置动作，多一步确认等于延迟停机。
-  liftBusy.value = action
-  try { await (action === 'stop' ? stopInspectionLift() : moveInspectionLift(action)) }
-  catch (error) { ElMessage.error(apiErrorMessage(error, '升降指令失败')) }
-  finally { liftBusy.value = '' }
+/* ------------------------------ 结果图 ------------------------------ */
+// 检测只存结果图（不录像）：event 档的图入库，按 taskRunId 从媒体库查最近 12 张。
+// interval 档默认只落盘不入库（frames.interval_register=false），这里会是空的。
+async function loadResults() {
+  const id = task.value.taskRunId
+  if (!id) {
+    resultImages.value = []
+    return
+  }
+  resultLoading.value = true
+  resultError.value = ''
+  try {
+    const value = unwrap(await listMediaAssets({ taskRunId: id, mediaType: 'image', limit: RESULT_LIMIT }), {})
+    const items = value.items || []
+    for (const item of resultImages.value) {
+      if (item.url) URL.revokeObjectURL(item.url)
+    }
+    resultImages.value = await Promise.all(items.map(async (item) => {
+      try {
+        return { ...item, url: await loadImageUrl(item.assetId) }
+      } catch {
+        return { ...item, url: '' }
+      }
+    }))
+  } catch (error) {
+    resultError.value = apiErrorMessage(error, '结果图读取失败')
+  } finally {
+    resultLoading.value = false
+  }
 }
+
+// 空态要分清「没有变化」和「这个档位本来就不入库」，否则会被当成功能坏了。
+const resultEmptyText = computed(() => {
+  if (!task.value.taskRunId) return '启动检测后，有目标变化的帧会出现在这里'
+  if (task.value.policy === 'interval' && !resultImages.value.length) {
+    return '当前档位只落盘不入库，点「打开检测结果」按目录查看'
+  }
+  return '本次没有目标变化，未产生结果图'
+})
+
+function formatSize(bytes) {
+  const value = Number(bytes) || 0
+  if (!value) return ''
+  return value > 1024 * 1024 ? `${(value / 1024 / 1024).toFixed(1)} MB` : `${Math.round(value / 1024)} KB`
+}
+
+function openResultImage(item) {
+  if (!item.url) return
+  window.open(item.url, '_blank', 'noopener')
+}
+
 async function openResults() {
   if (openingFolder.value || !task.value.taskRunId) return
   openingFolder.value = true
@@ -501,7 +538,13 @@ async function openResults() {
 // 任务进入终态后 3s 关掉推送：再留着只是让 worker 每 500ms 白跑一次 IPC。
 watch(active, (value, previous) => {
   if (value) openStatusChannel()
-  else if (previous) window.setTimeout(() => { if (!active.value && !disposed) stopStatusChannel() }, 3000)
+  else if (previous) {
+    window.setTimeout(() => {
+      if (!active.value && !disposed) stopStatusChannel()
+      // 收尾后结果图已经落库，刷新一次缩略图。
+      if (!disposed) loadResults()
+    }, 3000)
+  }
 })
 
 onMounted(async () => {
@@ -523,46 +566,43 @@ onMounted(async () => {
       selected.value = selected.value.filter(id => rows.some(item => item.id === id))
     }
   } catch { /* 默认八路目录 */ }
-  try {
-    runtime.value = unwrap(await getInspectionConfig({ configType: 'inspection' }), {})
-    // 默认跟随后端 default_capability；失效（未启用/改名）就交回后端默认。
-    const preferred = runtime.value?.defaultCapability || ''
-    capability.value = modelOptions.value.some((item) => item.value === preferred) ? preferred : ''
-  } catch { /* 任务实际配置由后端校验 */ }
+  // 模型目录异步到货后再定默认值：defaultCapability 是 computed，会跟着 options 更新。
+  await loadCatalog()
   if (disposed) return
+  capability.value = defaultCapability.value
   restoring.value = false
   // 先取一次完整状态，再订阅推送：刷新页面后能立刻看到当前进度。
-  if (task.value.taskRunId) openStatusChannel()
+  if (task.value.taskRunId) {
+    openStatusChannel()
+    loadResults()
+  }
 })
 onBeforeUnmount(() => {
   disposed = true
   window.removeEventListener('keydown', onShutterKey)
   stopStatusChannel()
   if (audioUrl.value) URL.revokeObjectURL(audioUrl.value)
+  for (const item of resultImages.value) {
+    if (item.url) URL.revokeObjectURL(item.url)
+  }
 })
 </script>
 
 <template>
   <div class="detection-page">
-    <PageHeader title="实时检测" description="多路摄像头实时检测、预览与录像" />
+    <PageHeader title="实时检测" description="多路取帧检测：只出结果图，不录像；需要视频请用「手动采集」" />
     <div class="setup-grid">
       <el-card shadow="never">
         <template #header><h2>摄像头与音频</h2></template>
-        <div class="selection-actions">
-          <el-button v-for="count in [1, 4, 8]" :key="count" :disabled="active || restoring" @click="chooseCount(count)">{{ count }} 路</el-button>
-          <span>已选 {{ selected.length }} 路</span>
-        </div>
-        <el-checkbox-group v-model="selected" :disabled="active || restoring" class="camera-options">
-          <el-checkbox v-for="camera in cameras" :key="camera.id" :value="camera.id" border>
-            <span>{{ camera.label || camera.id }}</span><small v-if="camera.host">{{ camera.host }}</small>
-          </el-checkbox>
-        </el-checkbox-group>
+        <CameraPicker
+          v-model="selected"
+          :options="cameraOptions"
+          :disabled="active || restoring"
+          quick
+        />
         <div class="controls">
           <el-button :icon="Microphone" :loading="audioBusy" :disabled="restoring" @click="captureAudio">采集 {{ AUDIO_DURATION }} 秒音频</el-button>
           <el-button :disabled="restoring" @click="openAudioPanel">录音记录</el-button>
-          <el-button :icon="Top" :loading="liftBusy === 'up'" :disabled="Boolean(liftBusy)" @click="lift('up')">升起</el-button>
-          <el-button :icon="Bottom" :loading="liftBusy === 'down'" :disabled="Boolean(liftBusy)" @click="lift('down')">下降</el-button>
-          <el-button type="danger" :loading="liftBusy === 'stop'" @click="lift('stop')">急停</el-button>
         </div>
       </el-card>
       <el-card shadow="never">
@@ -611,21 +651,16 @@ onBeforeUnmount(() => {
       <template #header><div class="results-header"><h2>每路状态</h2><span class="config-note">后端 camera_stats 实时值</span></div></template>
       <el-table :data="cameraRows" size="small">
         <el-table-column prop="cameraId" label="相机" width="90" />
-        <el-table-column label="状态" width="100">
+        <el-table-column label="状态" width="110">
           <template #default="{ row }"><el-tag size="small" :type="cameraStateMeta(row.state).type">{{ cameraStateMeta(row.state).label }}</el-tag></template>
         </el-table-column>
-        <el-table-column prop="processed" label="已检测" width="80" />
-        <el-table-column label="检测 fps" width="85">
+        <el-table-column prop="processed" label="已检测" width="90" />
+        <el-table-column label="检测 fps" width="95">
           <template #default="{ row }">{{ row.detectFps.toFixed(1) }}</template>
         </el-table-column>
         <el-table-column prop="dropped" label="丢帧(覆盖)" width="100" />
-        <el-table-column prop="stale" label="过期帧" width="80" />
-        <el-table-column prop="decodeErrors" label="解码错误" width="90" />
-        <el-table-column label="解码 fps" width="85">
-          <template #default="{ row }">{{ row.decodeFps.toFixed(1) }}</template>
-        </el-table-column>
-        <el-table-column prop="packets" label="主码流收包" width="100" />
-        <el-table-column prop="sessions" label="重连" width="70" />
+        <el-table-column prop="images" label="存图数" width="90" />
+        <el-table-column prop="decodeErrors" label="解码错误" width="95" />
         <el-table-column prop="note" label="说明" min-width="180" show-overflow-tooltip />
       </el-table>
     </el-card>
@@ -650,24 +685,46 @@ onBeforeUnmount(() => {
         · 焦点不在输入框或按钮上时，按回车也可触发
       </p>
       <p v-if="rateHint" class="config-note">{{ rateHint }}</p>
-      <div v-if="previewIds.length" class="preview-grid" :class="{ single: previewIds.length === 1, eight: previewIds.length > 4 }">
-        <InspectionPreview v-for="id in previewIds" :key="task.taskRunId + ':' + id" :task-run-id="task.taskRunId" :camera-id="id" />
-      </div>
-      <el-empty v-else :description="task.taskRunId ? '任务已结束，可打开本次任务文件夹查看录像与检测记录' : '启动检测后显示实时视频预览'" />
-      <div v-if="snapshots.length" class="snapshot-section">
+      <FrameWall
+        v-if="previewIds.length"
+        :task-run-id="task.taskRunId || ''"
+        :camera-ids="previewIds"
+        :stats="task.cameraStats || {}"
+      />
+      <el-empty v-else :description="task.taskRunId ? '任务已结束，可打开结果目录查看结果图' : '启动检测后这里显示每路最新一帧'" />
+      <div class="result-section">
         <div class="results-header">
-          <h3>最近抓拍</h3>
-          <span class="config-note">已归档到媒体库（media_assets，mediaType=image）</span>
+          <h3>结果图</h3>
+          <span class="config-note">
+            只存有目标变化的帧，画框后入库（mediaType=image）· 最近 {{ resultImages.length }} 张
+          </span>
         </div>
-        <SnapshotStrip :batches="snapshots" />
+        <el-alert v-if="resultError" :title="resultError" type="warning" :closable="false" />
+        <div v-if="resultImages.length" class="result-grid">
+          <button
+            v-for="item in resultImages"
+            :key="item.assetId"
+            type="button"
+            class="result-thumb"
+            :title="`${item.deviceId || ''} · ${(item.capturedAt || '').replace('T', ' ').slice(0, 19)}`"
+            @click="openResultImage(item)"
+          >
+            <img v-if="item.url" :src="item.url" :alt="item.fileName || '结果图'" />
+            <span class="result-thumb__meta">
+              <span class="mono">{{ item.deviceId || '—' }}</span>
+              <span>{{ formatSize(item.sizeBytes) }}</span>
+            </span>
+          </button>
+        </div>
+        <el-empty v-else-if="!resultLoading" :description="resultEmptyText" :image-size="64" />
       </div>
     </el-card>
     <el-dialog v-model="audioVisible" title="录音记录" width="min(720px, 94vw)">
       <el-alert v-if="audioError" :title="audioError" type="error" :closable="false" />
       <el-table v-loading="audioLoading" :data="audioAssets" size="small">
         <el-table-column label="时间" width="170"><template #default="{ row }">{{ (row.capturedAt || '').replace('T', ' ').slice(0, 19) }}</template></el-table-column>
-        <el-table-column prop="fileName" label="文件" min-width="180" show-overflow-tooltip />
-        <el-table-column label="大小" width="90"><template #default="{ row }">{{ ((row.sizeBytes || 0) / 1024).toFixed(0) }} KB</template></el-table-column>
+        <el-table-column prop="fileName" label="文件" min-width="220" show-overflow-tooltip />
+        <el-table-column label="大小" width="110"><template #default="{ row }">{{ ((row.sizeBytes || 0) / 1024).toFixed(0) }} KB</template></el-table-column>
         <el-table-column label="质量" width="100">
           <template #default="{ row }"><el-tag size="small" :type="qualityTag(row.qualityState)">{{ qualityLabel(row.qualityState) }}</el-tag></template>
         </el-table-column>
@@ -699,7 +756,11 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .results-header { justify-content: space-between; }
 .results-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .results-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.snapshot-section { display: flex; flex-direction: column; gap: 10px; margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--el-border-color-lighter); }
+.result-section { display: flex; flex-direction: column; gap: 10px; margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--el-border-color-lighter); }
+.result-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.result-thumb { position: relative; padding: 0; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; overflow: hidden; background: #0c1420; cursor: zoom-in; }
+.result-thumb img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+.result-thumb__meta { position: absolute; inset: auto 0 0; display: flex; justify-content: space-between; gap: 6px; padding: 3px 6px; background: rgb(0 0 0 / 55%); color: #fff; font-size: 11px; }
 .selection-actions { margin-bottom: 18px; }
 .selection-actions span, .config-note { color: var(--el-text-color-secondary); font-size: 13px; overflow-wrap: anywhere; }
 .camera-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 24px; }
@@ -707,10 +768,7 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .camera-options small { display: block; margin-top: 4px; color: var(--el-text-color-secondary); }
 .controls { margin-top: 18px; }
 .controls :deep(.el-button + .el-button), .selection-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.preview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.preview-grid.single { grid-template-columns: 1fr; }
-.preview-grid.eight { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .audio-player { margin-top: 12px; }
-@media (max-width: 1200px) { .preview-grid.eight { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 800px) { .setup-grid, .preview-grid, .preview-grid.eight { grid-template-columns: 1fr; } }
+@media (max-width: 1200px) { .result-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 800px) { .setup-grid, .result-grid { grid-template-columns: 1fr; } }
 </style>

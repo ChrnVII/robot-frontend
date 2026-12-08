@@ -13,17 +13,22 @@ import { Refresh, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
 import AsyncSection from '@/components/AsyncSection.vue'
+import CameraPicker from '@/components/CameraPicker.vue'
 import FileList from '@/components/FileList.vue'
+import FrameWall from '@/components/FrameWall.vue'
+import InspectionPreview from '@/components/InspectionPreview.vue'
 import MediaPreviewDialog from '@/components/MediaPreviewDialog.vue'
 import PathCard from '@/components/PathCard.vue'
 import {
-  fetchManagedFileBlob, fetchPreviewBlob, getInspectionConfig, getInspectionStatus,
+  fetchManagedFileBlob, fetchPreviewBlob, getInspectionStatus,
   openInspectionFolder, startInspection, stopInspection
 } from '@/api/inspection'
 import { getActiveAudioRecording, startAudioRecording, stopAudioRecording } from '@/api/audio'
 import { listCameras } from '@/api/cameras'
+import { cameraStreamBlockReason } from '@/api/cameraStream'
 import { unwrap } from '@/api/envelope'
 import { useActiveInspection } from '@/composables/useActiveInspection'
+import { useModelCatalog } from '@/composables/useModelCatalog'
 import { useAsyncData } from '@/composables/useAsyncData'
 import { getErrorMessage } from '@/utils/request'
 
@@ -37,7 +42,9 @@ const selected = ref([])
 const modelCapability = ref('')
 const durationMode = ref('manual')               // preset / custom / manual
 const presetMinutes = ref(5)
-const customMinutes = ref(15)
+// 自定义用「分 + 秒」两格：现场经常要 30 秒、90 秒这种量级，分钟粒度太粗。
+const customMinutes = ref(0)
+const customSeconds = ref(30)
 const taskName = ref('手动采集')
 
 const task = ref(null)                           // 视频任务状态（自己的或别人正在跑的）
@@ -82,24 +89,18 @@ const cameraOptions = computed(() => {
   })
 })
 
-// 可用模型清单来自后端配置（models 段），不在前端写死模型名。
-const { data: runtimeConfig, load: loadRuntimeConfig } = useAsyncData(
-  async () => {
-    try {
-      return unwrap(await getInspectionConfig({ configType: 'inspection' }), {}) || {}
-    } catch {
-      return {}
-    }
-  },
-  { initialData: {} }
-)
-
-const modelOptions = computed(() => (runtimeConfig.value.models || [])
-  .filter((item) => item.enabled !== false && item.capability)
-  .map((item) => ({ value: item.capability, label: item.displayName || item.id })))
+// 可用模型清单来自后端配置（models 段），与检测页共用同一份目录逻辑。
+// 采集页默认不选模型（纯录制）；选了才推理。
+const { options: modelOptions } = useModelCatalog()
 
 // 选了模型才推理；不选就是纯录制（与旧「模型检测」开关等价）。
 const pipeline = computed(() => (modelCapability.value ? 'inference' : 'passthrough'))
+// 浏览器能不能硬解子码流：不能（http + 局域网 IP / 老浏览器）时让后端多解码出帧图，
+// 预览退回 1 fps 帧墙，至少不是一块黑屏。
+const streamBlocked = cameraStreamBlockReason()
+const liveRunId = computed(() => task.value?.taskRunId || '')
+const liveIds = computed(() => (wantVideo.value && liveRunId.value ? (task.value?.cameraIds || []) : []))
+const liveStats = computed(() => task.value?.cameraStats || {})
 const modelHint = computed(() => {
   if (!modelOptions.value.length) return '未配置可用模型，当前只能只录制'
   return modelCapability.value ? '边录边推理（占 CPU）' : '只录制不推理（推荐采集时使用）'
@@ -145,8 +146,20 @@ const blockedByOther = computed(() => active.busy.value && active.taskRunId.valu
 
 const durationSeconds = computed(() => {
   if (durationMode.value === 'manual') return 0
-  const minutes = durationMode.value === 'preset' ? presetMinutes.value : Number(customMinutes.value)
-  return Math.max(0, Math.round((Number(minutes) || 0) * 60))
+  if (durationMode.value === 'preset') return Math.max(0, Math.round((Number(presetMinutes.value) || 0) * 60))
+  const minutes = Math.max(0, Number(customMinutes.value) || 0)
+  const seconds = Math.max(0, Number(customSeconds.value) || 0)
+  return Math.round(minutes * 60 + seconds)
+})
+
+// 自定义至少要有一秒，否则等于「不限」，会和用户选的模式打架。
+const customInvalid = computed(() => durationMode.value === 'custom' && durationSeconds.value <= 0)
+const durationText = computed(() => {
+  const total = durationSeconds.value
+  if (!total) return '不限（手动结束）'
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return [minutes ? `${minutes} 分` : '', seconds ? `${seconds} 秒` : ''].filter(Boolean).join(' ')
 })
 
 // 终态时刻（毫秒）：任务结束后用它把已用时长钉住。
@@ -288,6 +301,10 @@ async function start() {
     ElMessage.warning('请至少选择一个摄像头')
     return
   }
+  if (customInvalid.value) {
+    ElMessage.warning('自定义时长至少 1 秒')
+    return
+  }
   if (blockedByOther.value) {
     ElMessage.warning(`已有任务在运行（${active.state.value}），请先在对应页面停止`)
     return
@@ -304,6 +321,8 @@ async function start() {
         mode: ({ 1: 'single', 4: 'four', 8: 'eight' }[selected.value.length] || 'custom'),
         durationSeconds: durationSeconds.value,
         pipeline: pipeline.value,
+        // 硬解不可用时后端要额外解码出帧图（只多花解码，不改变录制行为）。
+        liveFrames: Boolean(streamBlocked),
         // 只录制时不传能力名，避免后端校验一个没被使用的模型。
         capability: modelCapability.value || undefined
       }), {})
@@ -486,22 +505,7 @@ onBeforeUnmount(() => {
             </el-form-item>
 
             <el-form-item v-if="wantVideo" label="摄像头">
-              <div class="camera-picker">
-                <div class="camera-picker__actions">
-                  <el-button text size="small" @click="selected = cameraOptions.filter((i) => !i.disabled).map((i) => i.value)">全选</el-button>
-                  <el-button text size="small" @click="selected = []">清空</el-button>
-                  <span class="text-muted">已选 {{ selected.length }} 路</span>
-                </div>
-                <el-checkbox-group v-model="selected" class="camera-picker__list">
-                  <el-checkbox
-                    v-for="item in cameraOptions"
-                    :key="item.value"
-                    :value="item.value"
-                    :disabled="item.disabled"
-                    border
-                  >{{ item.label }}</el-checkbox>
-                </el-checkbox-group>
-              </div>
+              <CameraPicker v-model="selected" :options="cameraOptions" :disabled="running" />
             </el-form-item>
 
             <el-form-item v-if="wantVideo" label="检测模型">
@@ -534,9 +538,16 @@ onBeforeUnmount(() => {
                 <el-radio-button v-for="item in DURATION_PRESETS" :key="item" :value="item">{{ item }} 分钟</el-radio-button>
               </el-radio-group>
             </el-form-item>
-            <el-form-item v-if="durationMode === 'custom'" label="分钟数">
-              <el-input-number v-model="customMinutes" :min="1" :max="120" />
-              <span class="field-hint">到点后后端自动收尾</span>
+            <el-form-item v-if="durationMode === 'custom'" label="时长">
+              <div class="duration-picker">
+                <el-input-number v-model="customMinutes" :min="0" :max="120" :step="1" controls-position="right" />
+                <span class="duration-unit">分</span>
+                <el-input-number v-model="customSeconds" :min="0" :max="59" :step="5" controls-position="right" />
+                <span class="duration-unit">秒</span>
+                <span class="field-hint">
+                  {{ customInvalid ? '至少 1 秒' : `到点后自动收尾 · ${durationText}` }}
+                </span>
+              </div>
             </el-form-item>
 
             <el-form-item label="任务名">
@@ -639,6 +650,44 @@ onBeforeUnmount(() => {
           <FileList :files="files" empty-text="采集开始后这里会列出每路的录像文件" @preview="openPreview" />
         </section>
       </div>
+
+      <section v-if="wantVideo" class="view-panel">
+        <div class="view-panel__head">
+          <h2>实时画面</h2>
+          <small>
+            {{ liveIds.length
+              ? (streamBlocked ? `帧图兜底 1 fps · ${liveIds.length} 路` : `子码流预览 · ${liveIds.length} 路`)
+              : '开始采集后显示勾选的路' }}
+          </small>
+        </div>
+        <el-alert
+          v-if="streamBlocked"
+          class="capture-alert"
+          type="info"
+          :closable="false"
+          show-icon
+          :title="streamBlocked"
+          description="已自动切换为 1 fps 帧图预览，录制与检测不受影响。"
+        />
+        <template v-if="liveIds.length">
+          <FrameWall
+            v-if="streamBlocked"
+            :task-run-id="liveRunId"
+            :camera-ids="liveIds"
+            :stats="liveStats"
+            :interval="1000"
+          />
+          <div v-else class="capture-preview-grid" :class="{ eight: liveIds.length > 4 }">
+            <InspectionPreview
+              v-for="id in liveIds"
+              :key="liveRunId + ':' + id"
+              :task-run-id="liveRunId"
+              :camera-id="id"
+            />
+          </div>
+        </template>
+        <el-empty v-else description="开始采集后，这里显示勾选路数的实时画面" :image-size="60" />
+      </section>
     </AsyncSection>
 
     <MediaPreviewDialog
@@ -658,35 +707,45 @@ onBeforeUnmount(() => {
   align-items: start;
 }
 
+.capture-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.capture-preview-grid.eight {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 1280px) {
+  .capture-preview-grid.eight { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 .capture-alert {
   margin-bottom: var(--app-gap);
-}
-
-.camera-picker {
-  width: 100%;
-}
-
-.camera-picker__actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.camera-picker__list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 6px;
-}
-
-.camera-picker__list :deep(.el-checkbox) {
-  margin-right: 0;
 }
 
 .field-hint {
   margin-left: 10px;
   color: var(--app-text-muted);
   font-size: 12px;
+}
+
+/* 自定义时长：分 + 秒两格，宽度收窄，避免把表单挤成两行 */
+.duration-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.duration-picker :deep(.el-input-number) {
+  width: 104px;
+}
+
+.duration-unit {
+  color: var(--app-text-secondary);
+  font-size: 13px;
 }
 
 .disabled-option {

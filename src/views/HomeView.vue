@@ -3,15 +3,17 @@
 // 数据全部来自 api/dashboard.js 的聚合快照，页面不拼装任何请求路径。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Bell, Monitor, Refresh, Timer } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import AsyncSection from '@/components/AsyncSection.vue'
 import InfoGroupCard from '@/components/InfoGroupCard.vue'
-import { DASHBOARD_MODULES, loadDashboard } from '@/api/dashboard'
+import { loadDashboard } from '@/api/dashboard'
 import { alertLevelMeta } from '@/api/alerts'
+import { stopInspection } from '@/api/inspection'
+import { useActiveInspection } from '@/composables/useActiveInspection'
 import { useAsyncData } from '@/composables/useAsyncData'
 import { useRefreshFeedback } from '@/composables/useRefreshFeedback'
-import { moduleIcon } from '@/composables/useModuleMeta'
 import { fixedNumber, formatTime } from '@/utils/format'
 
 const router = useRouter()
@@ -48,14 +50,6 @@ const platformStatus = computed(() => {
   // 后端在但核心不在：设备读数为空是"降级"，不是"离线"，两者处置方式不同。
   if (data.value.health?.degraded) return { text: '机器人核心离线', type: 'warning' }
   return { text: '系统离线', type: 'danger' }
-})
-
-const robotHint = computed(() => {
-  const parts = [
-    platform.value.mode && `模式 ${platform.value.mode}`,
-    platform.value.apiVersion && `API ${platform.value.apiVersion}`
-  ]
-  return parts.filter(Boolean).join(' · ') || '等待后端上报'
 })
 
 // —— 顶部三张分组卡的数据 ——
@@ -129,18 +123,6 @@ const deviceRows = computed(() => {
 /** 数据源为 simulator 的设备：这些通道的读数/回执不代表真实设备动作。 */
 const simulatedCount = computed(() => deviceRows.value.filter((item) => item.source === 'simulator').length)
 
-//: robot-core 的 DeviceState.health 取值 → 标签与颜色（ok / degraded / unavailable / fault）。
-const HEALTH_META = {
-  ok: { label: '正常', tag: 'success' },
-  degraded: { label: '降级', tag: 'warning' },
-  unavailable: { label: '未就绪', tag: 'info' },
-  fault: { label: '故障', tag: 'danger' }
-}
-
-function healthMeta(value) {
-  return HEALTH_META[value] || { label: value || '未知', tag: 'info' }
-}
-
 // 任务/告警计数直接读聚合快照；快照还没到（如接口失败）时给横杠而不是 0。
 const statusRows = computed(() => {
   const taskStats = data.value?.tasks
@@ -187,24 +169,76 @@ const environmentRows = computed(() => [
   readingRow('风速', telemetry.value.wind, { digits: 1, unit: 'm/s' })
 ])
 
-// 只有任务存在时才谈"运行中/已暂停"，否则显示占位符而不是误导性的状态。
-const taskStateText = computed(() => {
-  if (telemetry.value.task === undefined || telemetry.value.task === null || telemetry.value.task === '') {
-    return '—'
-  }
-  return `${telemetry.value.task} · ${telemetry.value.paused ? '已暂停' : '运行中'}`
+const updatedText = computed(() => (data.value ? formatTime(new Date()) : ''))
+
+/* ------------------------------ 当前任务条 ------------------------------ */
+// 巡检域只有一个任务槽位，首屏必须能一眼看到"现在有没有东西在跑"。
+// 之前这件事只能去检测页/采集页看，首页反而最不清楚。
+const activeInspection = useActiveInspection()
+const stopping = ref(false)
+const nowTick = ref(Date.now())
+let tickTimer = null
+
+const currentTask = computed(() => activeInspection.task.value)
+const currentState = computed(() => activeInspection.state.value)
+const currentKind = computed(() => (currentTask.value?.pipeline === 'frames' ? '智能检测' : '手动采集'))
+const currentStateText = computed(() => ({
+  starting: '启动中', running: '进行中', stopping: '收尾中'
+}[currentState.value] || currentState.value || '空闲'))
+// useActiveInspection 的 elapsedSeconds 不会自己走秒，这里用本地 tick 驱动。
+const currentElapsed = computed(() => {
+  const raw = currentTask.value?.startedAt
+  if (!raw) return ''
+  const started = typeof raw === 'number' ? raw * 1000 : Date.parse(String(raw))
+  if (!Number.isFinite(started)) return ''
+  const total = Math.max(0, Math.round((nowTick.value - started) / 1000))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return minutes ? `${minutes} 分 ${String(seconds).padStart(2, '0')} 秒` : `${seconds} 秒`
 })
 
-const updatedText = computed(() => (data.value ? formatTime(new Date()) : ''))
+function startTick() {
+  if (tickTimer) window.clearInterval(tickTimer)
+  tickTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000)
+}
+
+async function stopCurrent() {
+  const id = currentTask.value?.taskRunId
+  if (!id || stopping.value) return
+  try {
+    await ElMessageBox.confirm(
+      `停止后本次${currentKind.value}会收尾：视频/录音写盘完成，检测不再继续。确认停止？`,
+      '停止当前任务',
+      { type: 'warning', confirmButtonText: '停止', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  stopping.value = true
+  try {
+    await stopInspection(id)
+    ElMessage.success('已发送停止指令，正在收尾')
+    await activeInspection.refresh()
+  } catch (reason) {
+    ElMessage.error(reason?.message || '停止失败')
+  } finally {
+    stopping.value = false
+  }
+}
 
 onMounted(() => {
   load()
   startTimer()
+  startTick()
+  activeInspection.start()
   document.addEventListener('visibilitychange', handleVisibility)
 })
 
 onBeforeUnmount(() => {
   stopTimer()
+  if (tickTimer) window.clearInterval(tickTimer)
+  tickTimer = null
+  activeInspection.stop()
   document.removeEventListener('visibilitychange', handleVisibility)
 })
 
@@ -313,6 +347,37 @@ function openModule(path) {
         :title="`部分后端接口读取失败：${data.errors.join('；')}`"
       />
 
+      <!-- 当前任务条：全站唯一需要「一眼看到正在发生什么」的地方 -->
+      <section class="view-panel duty">
+        <div v-if="currentTask" class="duty__row">
+          <span class="duty__dot" aria-hidden="true" />
+          <div class="duty__copy">
+            <strong>{{ currentKind }} · {{ currentTask.taskName || currentTask.taskRunId }}</strong>
+            <small>
+              {{ currentStateText }}
+              <template v-if="currentElapsed"> · 已用 {{ currentElapsed }}</template>
+              <template v-if="currentTask.processed"> · 已处理 {{ currentTask.processed }} 帧</template>
+              <template v-if="currentTask.imagesSaved"> · 存图 {{ currentTask.imagesSaved }} 张</template>
+            </small>
+          </div>
+          <div class="duty__actions">
+            <el-button size="small" @click="openModule(currentKind === '智能检测' ? '/detect' : '/capture')">去查看</el-button>
+            <el-button size="small" type="danger" plain :loading="stopping" @click="stopCurrent">停止</el-button>
+          </div>
+        </div>
+        <div v-else class="duty__row">
+          <span class="duty__dot duty__dot--idle" aria-hidden="true" />
+          <div class="duty__copy">
+            <strong>当前没有任务在跑</strong>
+            <small>巡检域只有一个任务槽位：要视频用采集，要看检测结果图用智能检测</small>
+          </div>
+          <div class="duty__actions">
+            <el-button size="small" type="primary" @click="openModule('/detect')">开始检测</el-button>
+            <el-button size="small" @click="openModule('/capture')">开始采集</el-button>
+          </div>
+        </div>
+      </section>
+
       <!-- 三张分组卡：设备身份 / 运行指标 / 环境读数，各自内部再细分行 -->
       <div class="overview-grid">
         <InfoGroupCard title="机器人" kind="robot" :rows="robotRows" :progress="batteryProgress">
@@ -328,30 +393,6 @@ function openModule(path) {
 
         <InfoGroupCard title="环境" kind="env" :rows="environmentRows" />
       </div>
-
-      <section class="view-panel home-modules">
-        <div class="view-panel__head">
-          <h2>功能模块</h2>
-          <small>{{ robotHint }}</small>
-        </div>
-        <div class="module-grid">
-          <button
-            v-for="module in DASHBOARD_MODULES"
-            :key="module.key"
-            type="button"
-            class="module-card"
-            @click="openModule(module.path)"
-          >
-            <el-icon class="module-card__icon" :size="20">
-              <component :is="moduleIcon(module.key)" />
-            </el-icon>
-            <span class="module-card__copy">
-              <strong>{{ module.label }}</strong>
-              <small>{{ module.description }}</small>
-            </span>
-          </button>
-        </div>
-      </section>
 
       <section class="view-panel">
         <div class="view-panel__head">
@@ -375,48 +416,6 @@ function openModule(path) {
           <el-table-column prop="content" label="内容" min-width="240" show-overflow-tooltip />
           <el-table-column prop="station" label="站点" width="90" />
         </el-table>
-      </section>
-
-      <section class="view-panel">
-        <div class="view-panel__head">
-          <h2>设备状态</h2>
-          <small>来自 robot-core 自检 · 共 {{ deviceRows.length }} 个设备</small>
-        </div>
-        <!-- 这张表只用后端真实上报的字段。
-             此前这里是 固件版本 / SDK / 位置 x,y,yaw / CPU / 磁盘 —— robot-core 的
-             health 里根本没有这些字段，于是六格永远是横杠，看着像"功能全坏"。 -->
-        <el-table :data="deviceRows" size="small" border>
-          <template #empty>
-            <el-empty description="robot-core 未上报设备状态" :image-size="60" />
-          </template>
-          <el-table-column prop="deviceId" label="设备" width="130" />
-          <el-table-column label="健康" width="110">
-            <template #default="{ row }">
-              <el-tag size="small" effect="light" :type="healthMeta(row.health).tag">
-                {{ healthMeta(row.health).label }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="数据源" min-width="200">
-            <template #default="{ row }">
-              <span class="mono">{{ row.source || '—' }}</span>
-              <!-- source=simulator 就是驱动层没接真机：读数与回执都不代表现场动作 -->
-              <el-tag v-if="row.source === 'simulator'" size="small" type="info" effect="plain" class="sim-tag">模拟</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="最近采样" width="180">
-            <template #default="{ row }">{{ row.sampledAt ? formatTime(row.sampledAt) : '—' }}</template>
-          </el-table-column>
-          <el-table-column label="质量" width="100">
-            <template #default="{ row }">{{ row.quality || '—' }}</template>
-          </el-table-column>
-        </el-table>
-
-        <div class="device-foot">
-          <span>机器人 {{ platform.robotId || '—' }}</span>
-          <span>接口 {{ platform.apiVersion || '—' }}</span>
-          <span>当前任务 {{ taskStateText }}</span>
-        </div>
       </section>
     </AsyncSection>
   </div>
@@ -555,17 +554,55 @@ function openModule(path) {
   font-size: 12px;
 }
 
-.sim-tag {
-  margin-left: 6px;
+/* 当前任务条：值班时第一眼要看的就是这里 */
+.duty__row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
-.device-foot {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-top: 10px;
+.duty__dot {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 50%;
+  background: var(--app-success);
+  box-shadow: 0 0 0 3px rgb(47 158 95 / 18%);
+  animation: duty-pulse 1.6s ease-in-out infinite;
+}
+
+.duty__dot--idle {
+  background: var(--app-text-muted);
+  box-shadow: none;
+  animation: none;
+}
+
+@keyframes duty-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.duty__copy {
+  flex: 1;
+  min-width: 200px;
+}
+
+.duty__copy strong {
+  display: block;
+  color: var(--app-text);
+  font-size: 14px;
+}
+
+.duty__copy small {
   color: var(--app-text-muted);
   font-size: 12px;
+}
+
+.duty__actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 /* 骨架：与真实布局同构（3 张分组卡 + 一块面板），避免加载完成时高度突变 */.home-skeleton__card {

@@ -332,6 +332,16 @@ onBeforeUnmount(() => {
       </template>
     </PageHeader>
 
+    <!-- 首屏骨架：cloud-agent 的控制面经 backend 转发，冷启动时要等一次 IPC。
+         没有骨架时页面会先空白一下再"蹦"出整页卡片。 -->
+    <el-skeleton v-if="!status && !error" class="cloud-skeleton" animated>
+      <template #template>
+        <el-skeleton-item variant="rect" class="cloud-skeleton__block" style="height: 84px" />
+        <el-skeleton-item variant="rect" class="cloud-skeleton__block" style="height: 220px" />
+        <el-skeleton-item variant="rect" class="cloud-skeleton__block" style="height: 160px" />
+      </template>
+    </el-skeleton>
+
     <el-alert
       v-if="agentDown"
       type="error"
@@ -499,12 +509,12 @@ onBeforeUnmount(() => {
         <el-table-column label="大小" width="110">
           <template #default="{ row }">{{ sizeText(row.totalSize) }}</template>
         </el-table-column>
-        <el-table-column label="进度" min-width="180">
+        <el-table-column label="进度" min-width="160">
           <template #default="{ row }">
             <el-progress :percentage="row.percent || 0" :stroke-width="8" />
           </template>
         </el-table-column>
-        <el-table-column prop="state" label="状态" width="100" />
+        <el-table-column prop="state" label="状态" width="110" />
         <el-table-column label="操作" width="90">
           <template #default="{ row }">
             <el-button link type="danger" :disabled="busy !== ''" @click="cancelUpload(row)">取消</el-button>
@@ -601,6 +611,17 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.cloud-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-gap);
+}
+
+.cloud-skeleton__block {
+  width: 100%;
+  border-radius: var(--app-radius);
+}
+
 .alert-line {
   margin: 4px 0 0;
   font-size: 12px;

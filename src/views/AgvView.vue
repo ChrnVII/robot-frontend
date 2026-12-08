@@ -158,7 +158,7 @@ function quickStop() {
             <el-empty description="robot-core 未上报底盘设备" :image-size="60" />
           </template>
           <el-table-column prop="deviceId" label="设备" width="120" />
-          <el-table-column label="健康" width="100">
+          <el-table-column label="健康" width="110">
             <template #default="{ row }">
               <el-tag size="small" effect="light" :type="row.health === 'ok' ? 'success' : 'warning'">
                 {{ row.health === 'ok' ? '正常' : row.health || '未知' }}

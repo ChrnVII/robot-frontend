@@ -89,11 +89,14 @@ export function deleteRecording(name) {
 /** 浏览器是否具备解码条件：安全上下文（HTTPS/localhost）+ WebCodecs。 */
 export function cameraStreamBlockReason() {
   if (typeof window === 'undefined') return '当前环境不支持浏览器解码'
+  // 顺序不能反：非安全上下文（http + 局域网 IP）时，Chrome 会把 VideoDecoder
+  // 直接藏起来，先判 VideoDecoder 会把原因误报成「浏览器不支持」，
+  // 让人去升级浏览器，而真正要改的是访问地址（localhost / HTTPS）。
+  if (!window.isSecureContext) {
+    return '页面不是安全上下文（http + 局域网 IP），WebCodecs 已被浏览器禁用：请改用 localhost / 127.0.0.1 或 HTTPS 访问'
+  }
   if (typeof window.VideoDecoder !== 'function') {
     return '当前浏览器不支持 WebCodecs，请使用较新版 Chrome / Edge'
-  }
-  if (!window.isSecureContext) {
-    return '页面不是安全上下文，WebCodecs 已被浏览器禁用：请用 HTTPS 或 localhost 访问'
   }
   return ''
 }

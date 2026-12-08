@@ -249,7 +249,7 @@ async function reload() {
               <el-switch v-model="row[column.prop]" size="small" />
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="80" fixed="right" align="center">
+          <el-table-column label="操作" width="110" fixed="right" align="center">
             <template #default="{ $index }">
               <el-button text type="danger" size="small" :icon="Delete" @click="removeStation($index)">删除</el-button>
             </template>
