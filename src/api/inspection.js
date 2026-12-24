@@ -292,3 +292,18 @@ export function inspectionReportUrl(folder) {
   const base = String(import.meta.env.VITE_SERVER_URL || '').replace(/\/$/, '')
   return `${base}/api/v1/inspections/tasks/${encodeURIComponent(folder)}/report?t=${Date.now()}`
 }
+
+/* ------------------------------ 双模型对比（方式 A） ------------------------------ */
+
+export function generateInspectionCompare(folderA, folderB) {
+  return request({
+    url: '/api/v1/inspections/compare',
+    method: 'post',
+    data: { folderA, folderB }
+  })
+}
+
+export function inspectionCompareUrl(folderA, folderB) {
+  const base = String(import.meta.env.VITE_SERVER_URL || '').replace(/\/$/, '')
+  return `${base}/api/v1/inspections/compare/${encodeURIComponent(folderA)}/${encodeURIComponent(folderB)}?t=${Date.now()}`
+}

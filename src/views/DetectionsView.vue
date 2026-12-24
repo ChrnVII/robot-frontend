@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Camera, Document, FolderOpened, Microphone, VideoPlay, VideoPause } from '@element-plus/icons-vue'
+import { Camera, DataAnalysis, Document, FolderOpened, Microphone, VideoPlay, VideoPause } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import CameraPicker from '@/components/CameraPicker.vue'
 import FrameWall from '@/components/FrameWall.vue'
@@ -9,7 +9,8 @@ import { listCameras } from '@/api/cameras'
 import { unwrap, apiErrorMessage } from '@/api/envelope'
 import { captureMedia, captureSnapshots, getInspectionStatus, getInspectionStatusUrl,
   startInspection, stopInspection, openInspectionFolder,
-  listInspectionTasks, generateInspectionReport, inspectionReportUrl, updateEventCage } from '@/api/inspection'
+  listInspectionTasks, generateInspectionReport, inspectionReportUrl, updateEventCage,
+  generateInspectionCompare, inspectionCompareUrl } from '@/api/inspection'
 import { listMediaAssets, loadAudioUrl, loadImageUrl, downloadMediaAsset } from '@/api/media'
 import { useModelCatalog } from '@/composables/useModelCatalog'
 import { openLocalFolder } from '@/utils/localFolder'
@@ -398,6 +399,56 @@ async function generateReportFor(folder) {
   }
 }
 
+/* ------------------------------ 双模型对比 ------------------------------ */
+const compare = reactive({
+  visible: false, loading: false, generating: false, error: '',
+  items: [], folderA: '', folderB: '', url: ''
+})
+
+async function openComparePicker() {
+  compare.visible = true
+  compare.loading = true
+  compare.error = ''
+  compare.url = ''
+  try {
+    const value = unwrap(await listInspectionTasks(), {})
+    const all = value.items || []
+    // 优先列成组保存的任务（死鸡检测），没有则退回全部任务
+    const groupItems = all.filter((item) => item.saveStrategy === 'group' || Number(item.events) > 0)
+    compare.items = groupItems.length ? groupItems : all
+    const folders = compare.items.map((item) => item.folder)
+    if (!folders.includes(compare.folderA)) compare.folderA = folders[0] || ''
+    if (!folders.includes(compare.folderB) || compare.folderB === compare.folderA) {
+      compare.folderB = folders.find((folder) => folder !== compare.folderA) || ''
+    }
+  } catch (error) {
+    compare.error = apiErrorMessage(error, '任务列表读取失败')
+  } finally {
+    compare.loading = false
+  }
+}
+
+async function runCompare() {
+  if (!compare.folderA || !compare.folderB) {
+    ElMessage.warning('请选择两个任务')
+    return
+  }
+  if (compare.folderA === compare.folderB) {
+    ElMessage.warning('请选择两个不同的任务')
+    return
+  }
+  compare.generating = true
+  compare.error = ''
+  try {
+    unwrap(await generateInspectionCompare(compare.folderA, compare.folderB), {})
+    compare.url = inspectionCompareUrl(compare.folderA, compare.folderB)
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, '生成模型对比失败'))
+  } finally {
+    compare.generating = false
+  }
+}
+
 async function saveEventCage(event) {
   if (!report.folder || !event?.eventId) return
   report.savingEvent = event.eventId
@@ -760,6 +811,7 @@ onBeforeUnmount(() => {
               @click="onShutterClick"
             >{{ shutterBusy ? `抓拍中 ${shutterProgress.done}/${shutterProgress.total}` : '拍照' }}</el-button>
             <el-button :icon="Document" :loading="report.generating" :disabled="restoring || active" @click="openReportPicker">生成巡检报告</el-button>
+            <el-button :icon="DataAnalysis" :disabled="restoring || active" @click="openComparePicker">模型对比</el-button>
             <el-button :icon="FolderOpened" :loading="openingFolder" :disabled="!task.taskRunId" @click="openResults">打开检测结果</el-button>
           </div>
         </div>
@@ -844,6 +896,39 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
+    <el-dialog v-model="compare.visible" title="双模型对比（方式 A）" width="min(1200px, 96vw)" top="3vh">
+      <el-alert v-if="compare.error" :title="compare.error" type="error" :closable="false" />
+      <div class="compare-toolbar">
+        <el-select v-model="compare.folderA" filterable placeholder="任务 A" style="width: 340px">
+          <el-option
+            v-for="item in compare.items"
+            :key="item.folder"
+            :value="item.folder"
+            :label="`${item.taskName} · ${item.capability || '未记录模型'} · ${item.events || 0} 事件`"
+          />
+        </el-select>
+        <span>对比</span>
+        <el-select v-model="compare.folderB" filterable placeholder="任务 B" style="width: 340px">
+          <el-option
+            v-for="item in compare.items"
+            :key="item.folder"
+            :value="item.folder"
+            :label="`${item.taskName} · ${item.capability || '未记录模型'} · ${item.events || 0} 事件`"
+          />
+        </el-select>
+        <el-button type="primary" :loading="compare.generating" @click="runCompare">生成对比</el-button>
+      </div>
+      <p class="config-note">
+        选两个已完成的死鸡检测任务（分别跑 YOLO11n / RTMDet）；两次任务帧不同步，只做统计与定性对比，不做同帧双模型。
+      </p>
+      <el-empty v-if="!compare.url && !compare.generating" description="选择两个任务后点「生成对比」" :image-size="60" />
+      <iframe v-if="compare.url" :src="compare.url" class="report-frame compare-frame" title="双模型对比"></iframe>
+      <template #footer>
+        <el-button v-if="compare.url" @click="runCompare">重新生成</el-button>
+        <el-button @click="compare.visible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="audioVisible" title="录音记录" width="min(720px, 94vw)">
       <el-alert v-if="audioError" :title="audioError" type="error" :closable="false" />
       <el-table v-loading="audioLoading" :data="audioAssets" size="small">
@@ -896,6 +981,18 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .audio-player { margin-top: 12px; }
 @media (max-width: 1200px) { .result-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 800px) { .setup-grid, .result-grid { grid-template-columns: 1fr; } }
+
+.compare-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.compare-frame {
+  height: 68vh;
+}
 
 .report-frame { width: 100%; height: 62vh; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; margin-top: 8px; }
 .report-cages { margin: 8px 0; display: flex; flex-direction: column; gap: 6px; }
