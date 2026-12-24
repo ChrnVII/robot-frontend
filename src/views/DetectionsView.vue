@@ -1,14 +1,15 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Camera, FolderOpened, Microphone, VideoPlay, VideoPause } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Camera, Document, FolderOpened, Microphone, VideoPlay, VideoPause } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import CameraPicker from '@/components/CameraPicker.vue'
 import FrameWall from '@/components/FrameWall.vue'
 import { listCameras } from '@/api/cameras'
 import { unwrap, apiErrorMessage } from '@/api/envelope'
 import { captureMedia, captureSnapshots, getInspectionStatus, getInspectionStatusUrl,
-  startInspection, stopInspection, openInspectionFolder } from '@/api/inspection'
+  startInspection, stopInspection, openInspectionFolder,
+  listInspectionTasks, generateInspectionReport, inspectionReportUrl, updateEventCage } from '@/api/inspection'
 import { listMediaAssets, loadAudioUrl, loadImageUrl, downloadMediaAsset } from '@/api/media'
 import { useModelCatalog } from '@/composables/useModelCatalog'
 import { openLocalFolder } from '@/utils/localFolder'
@@ -22,7 +23,7 @@ const cameras = ref(Array.from({ length: 8 }, (_, index) => ({ id: 'cam' + Strin
 const selected = ref(['cam01'])
 const form = reactive({ taskName: '实时检测', durationSeconds: 0 })
 // 模型目录与默认值统一走 useModelCatalog（采集页共用同一份语义）。
-const { runtime, options: modelOptions, defaultCapability, labelOf, load: loadCatalog } = useModelCatalog()
+const { runtime, options: modelOptions, defaultCapability, labelOf, profileOf, load: loadCatalog } = useModelCatalog()
 // 本次任务用哪个模型：空表示交给后端 default_capability。
 const capability = ref('')
 const task = ref({ state: 'idle', cameraIds: [] })
@@ -56,6 +57,18 @@ const shutterTargets = computed(() => {
   return (task.value.cameraIds || []).filter((id) => !disabled[id])
 })
 const activeModel = computed(() => (capability.value ? { value: capability.value, label: labelOf(capability.value) } : null))
+// 死鸡双视角模型带 profile（paired 推理 + 成组保存）；鸡头/热应激没有 profile。
+const modelProfile = computed(() => profileOf(capability.value || defaultCapability.value || '') || null)
+const groupHint = computed(() => {
+  const profile = modelProfile.value
+  if (!profile) return ''
+  if (profile.saveStrategy === 'group') {
+    return '双视角成组检测：同层两路（cam02+cam01、cam04+cam03、cam06+cam05、cam08+cam07）左右拼接推理；'
+      + '检测到目标时按组保存（触发相机 + 同组相机 + cam05 编号图），只存结果图不录像。'
+  }
+  return ''
+})
+const isGroupModel = computed(() => modelProfile.value?.saveStrategy === 'group')
 // 相机目录 → CameraPicker 的选项形状（value/label/host）。
 const cameraOptions = computed(() => cameras.value.map((item) => ({
   value: item.id,
@@ -325,9 +338,78 @@ async function start() {
 }
 async function stop() {
   busy.value = 'stop'
-  try { applyStatus(unwrap(await stopInspection(task.value.taskRunId), {})) }
-  catch (error) { ElMessage.error(apiErrorMessage(error, '停止任务失败')) }
+  try {
+    applyStatus(unwrap(await stopInspection(task.value.taskRunId), {}))
+    const folder = currentTaskFolder()
+    if (folder) {
+      try {
+        await ElMessageBox.confirm('是否生成巡检报告？', '生成巡检报告', {
+          confirmButtonText: '是', cancelButtonText: '否', type: 'info'
+        })
+        await generateReportFor(folder)
+      } catch { /* 用户选「否」 */ }
+    }
+  } catch (error) { ElMessage.error(apiErrorMessage(error, '停止任务失败')) }
   finally { busy.value = '' }
+}
+
+/* ------------------------------ 巡检报告 ------------------------------ */
+const report = reactive({
+  visible: false, folder: '', generating: false, error: '', url: '',
+  summary: null, events: [], savingEvent: ''
+})
+const taskPicker = reactive({ visible: false, loading: false, items: [], picked: '', error: '' })
+
+function currentTaskFolder() {
+  const dir = String(task.value.outputDir || '')
+  return dir.split(/[\\/]/).filter(Boolean).pop() || ''
+}
+
+async function openReportPicker() {
+  taskPicker.visible = true
+  taskPicker.loading = true
+  taskPicker.error = ''
+  try {
+    const value = unwrap(await listInspectionTasks(), {})
+    taskPicker.items = value.items || []
+    if (!taskPicker.picked && taskPicker.items.length) taskPicker.picked = taskPicker.items[0].folder
+  } catch (error) {
+    taskPicker.error = apiErrorMessage(error, '任务列表读取失败')
+  } finally {
+    taskPicker.loading = false
+  }
+}
+
+async function generateReportFor(folder) {
+  if (!folder) return
+  report.generating = true
+  report.error = ''
+  report.folder = folder
+  try {
+    const value = unwrap(await generateInspectionReport(folder), {})
+    report.summary = value.summary || null
+    report.events = value.events || []
+    report.url = inspectionReportUrl(folder)
+    report.visible = true
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, '生成巡检报告失败'))
+  } finally {
+    report.generating = false
+  }
+}
+
+async function saveEventCage(event) {
+  if (!report.folder || !event?.eventId) return
+  report.savingEvent = event.eventId
+  try {
+    await updateEventCage(report.folder, event.eventId, event.cageNumber || '')
+    report.url = inspectionReportUrl(report.folder)
+    ElMessage.success('笼号已保存，报告已重新生成')
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, '保存笼号失败'))
+  } finally {
+    report.savingEvent = ''
+  }
 }
 // 没有进行中的任务时，本轮手动采集归到同一个「独立采集」编号，
 // 让多次采集的音频证据能按组归档。
@@ -645,6 +727,7 @@ onBeforeUnmount(() => {
     <el-alert v-if="statusError" :title="statusError" type="warning" :closable="false" />
     <el-alert v-if="task.error" :title="task.error" type="error" :closable="false" />
     <el-alert v-if="streamHint" :title="streamHint" type="info" :closable="false" />
+    <el-alert v-if="groupHint" :title="groupHint" type="info" :closable="false" />
     <el-alert v-for="error in errors" :key="error" :title="error" type="warning" :closable="false" />
     <el-alert v-for="error in disabledAlerts" :key="error" :title="error" type="error" :closable="false" />
     <el-card v-if="cameraRows.length" shadow="never">
@@ -676,6 +759,7 @@ onBeforeUnmount(() => {
               :disabled="restoring || !shutterTargets.length"
               @click="onShutterClick"
             >{{ shutterBusy ? `抓拍中 ${shutterProgress.done}/${shutterProgress.total}` : '拍照' }}</el-button>
+            <el-button :icon="Document" :loading="report.generating" :disabled="restoring || active" @click="openReportPicker">生成巡检报告</el-button>
             <el-button :icon="FolderOpened" :loading="openingFolder" :disabled="!task.taskRunId" @click="openResults">打开检测结果</el-button>
           </div>
         </div>
@@ -696,7 +780,9 @@ onBeforeUnmount(() => {
         <div class="results-header">
           <h3>结果图</h3>
           <span class="config-note">
-            只存有目标变化的帧，画框后入库（mediaType=image）· 最近 {{ resultImages.length }} 张
+            {{ isGroupModel
+              ? `成组保存：每次事件保存触发图 + 同组图 + cam05 编号图（mediaType=image）· 最近 ${resultImages.length} 张`
+              : `只存有目标变化的帧，画框后入库（mediaType=image）· 最近 ${resultImages.length} 张` }}
           </span>
         </div>
         <el-alert v-if="resultError" :title="resultError" type="warning" :closable="false" />
@@ -719,6 +805,45 @@ onBeforeUnmount(() => {
         <el-empty v-else-if="!resultLoading" :description="resultEmptyText" :image-size="64" />
       </div>
     </el-card>
+    <el-dialog v-model="taskPicker.visible" title="选择巡检任务" width="min(680px, 94vw)">
+      <el-alert v-if="taskPicker.error" :title="taskPicker.error" type="warning" :closable="false" />
+      <el-table v-loading="taskPicker.loading" :data="taskPicker.items" size="small" highlight-current-row @current-change="(row) => { if (row) taskPicker.picked = row.folder }">
+        <el-table-column width="46">
+          <template #default="{ row }">
+            <el-radio v-model="taskPicker.picked" :value="row.folder" @change="taskPicker.picked = row.folder">&nbsp;</el-radio>
+          </template>
+        </el-table-column>
+        <el-table-column prop="taskName" label="任务" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="folder" label="文件夹" min-width="220" show-overflow-tooltip />
+        <el-table-column label="事件" width="80"><template #default="{ row }">{{ row.events }}</template></el-table-column>
+        <el-table-column label="报告" width="80"><template #default="{ row }">{{ row.hasReport ? '已有' : '—' }}</template></el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="taskPicker.visible = false">取消</el-button>
+        <el-button type="primary" :loading="report.generating" :disabled="!taskPicker.picked" @click="generateReportFor(taskPicker.picked)">生成报告</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="report.visible" title="巡检报告" width="min(1100px, 96vw)" top="4vh">
+      <el-alert v-if="report.error" :title="report.error" type="error" :closable="false" />
+      <p v-if="report.summary" class="config-note">
+        事件 {{ report.summary.events || 0 }} 条 · 识别笼号 {{ report.summary.eventsWithCage || 0 }} 条 · 缺失 {{ report.summary.missing || 0 }} 次
+      </p>
+      <div v-if="report.events.length" class="report-cages">
+        <div v-for="event in report.events" :key="event.eventId" class="report-cage-row">
+          <span class="mono">{{ (event.time || '').replace('T', ' ').slice(0, 19) }}</span>
+          <span>{{ (event.triggerCameras || []).join('、') }}</span>
+          <el-input v-model="event.cageNumber" size="small" placeholder="笼号（可手改）" style="width: 180px" />
+          <el-button link type="primary" :loading="report.savingEvent === event.eventId" @click="saveEventCage(event)">保存并重生成</el-button>
+        </div>
+      </div>
+      <iframe v-if="report.url" :src="report.url" class="report-frame" title="巡检报告"></iframe>
+      <template #footer>
+        <el-button @click="report.url = inspectionReportUrl(report.folder)">刷新</el-button>
+        <el-button @click="report.visible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="audioVisible" title="录音记录" width="min(720px, 94vw)">
       <el-alert v-if="audioError" :title="audioError" type="error" :closable="false" />
       <el-table v-loading="audioLoading" :data="audioAssets" size="small">
@@ -771,4 +896,8 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .audio-player { margin-top: 12px; }
 @media (max-width: 1200px) { .result-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 800px) { .setup-grid, .result-grid { grid-template-columns: 1fr; } }
+
+.report-frame { width: 100%; height: 62vh; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; margin-top: 8px; }
+.report-cages { margin: 8px 0; display: flex; flex-direction: column; gap: 6px; }
+.report-cage-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
 </style>

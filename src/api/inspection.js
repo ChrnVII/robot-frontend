@@ -265,3 +265,30 @@ export function stopInspectionLift() {
 export function openInspectionFolder(taskRunId) {
   return request({ url: '/api/v1/inspections/' + encodeURIComponent(taskRunId) + '/open', method: 'post' })
 }
+
+/* ------------------------------ 巡检报告 ------------------------------ */
+
+export function listInspectionTasks() {
+  return request({ url: '/api/v1/inspections/tasks', method: 'get' })
+}
+
+export function listInspectionEvents(folder) {
+  return request({ url: `/api/v1/inspections/tasks/${encodeURIComponent(folder)}/events`, method: 'get' })
+}
+
+export function generateInspectionReport(folder) {
+  return request({ url: `/api/v1/inspections/tasks/${encodeURIComponent(folder)}/report`, method: 'post' })
+}
+
+export function updateEventCage(folder, eventId, cageNumber) {
+  return request({
+    url: `/api/v1/inspections/tasks/${encodeURIComponent(folder)}/events/${encodeURIComponent(eventId)}/cage`,
+    method: 'put',
+    data: { cageNumber }
+  })
+}
+
+export function inspectionReportUrl(folder) {
+  const base = String(import.meta.env.VITE_SERVER_URL || '').replace(/\/$/, '')
+  return `${base}/api/v1/inspections/tasks/${encodeURIComponent(folder)}/report?t=${Date.now()}`
+}

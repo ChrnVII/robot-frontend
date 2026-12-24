@@ -20,7 +20,11 @@ export function useModelCatalog() {
 
   const options = computed(() => (runtime.value.models || [])
     .filter((item) => item.enabled !== false && item.capability)
-    .map((item) => ({ value: item.capability, label: item.displayName || item.id })))
+    .map((item) => ({
+      value: item.capability,
+      label: item.displayName || item.id,
+      profile: item.profile || null
+    })))
 
   /** 后端默认能力；不在可选列表里（被禁用/改名）时返回空，交给后端兜底。 */
   const defaultCapability = computed(() => {
@@ -33,5 +37,10 @@ export function useModelCatalog() {
     return options.value.find((item) => item.value === value)?.label || value
   }
 
-  return { runtime, options, defaultCapability, labelOf, loading, error, load }
+  /** 能力名 → 行为档案（死鸡双视角/成组保存）；普通模型返回 null。 */
+  function profileOf(value) {
+    return options.value.find((item) => item.value === value)?.profile || null
+  }
+
+  return { runtime, options, defaultCapability, labelOf, profileOf, loading, error, load }
 }

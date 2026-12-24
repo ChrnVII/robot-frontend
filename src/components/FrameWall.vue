@@ -4,13 +4,14 @@
 // 为什么不用视频：检测链路只取帧（pipeline=frames），后端不推 H.264。
 // 顺带的好处是 http + 局域网 IP 也能正常看——非安全上下文里 VideoDecoder 会被藏掉，
 // 但 <img> 不受影响（这里走 blob，鉴权照常带 Authorization）。
-import { onBeforeUnmount, reactive, watch } from 'vue'
+// 布局：8 路用 2 列大格（4 路 2×2、1 路单格），点任意一格可全屏查看。
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { fetchInspectionFrameUrl } from '@/api/inspection'
 
 const props = defineProps({
   taskRunId: { type: String, default: '' },
   cameraIds: { type: Array, default: () => [] },
-  // camera_stats：用来在每格角标显示状态与当前帧目标数
+  // camera_stats：用来在每格角标显示状态与当前帧目标数/类别
   stats: { type: Object, default: () => ({}) },
   // 轮询间隔（毫秒）。检测频率 8 路时是 1 fps，2s 足够跟上且不浪费带宽。
   interval: { type: Number, default: 1200 }
@@ -18,6 +19,8 @@ const props = defineProps({
 
 const frames = reactive({})   // cameraId -> { url, error, at }
 const timers = new Map()
+const fullscreenId = ref('')
+const fullscreenUrl = ref('')
 let disposed = false
 
 function release(cameraId) {
@@ -57,10 +60,27 @@ function restart() {
 }
 
 watch(() => [props.taskRunId, props.cameraIds.join(',')], restart, { immediate: true })
+watch(fullscreenId, (value) => {
+  fullscreenUrl.value = value ? (frames[value]?.url || '') : ''
+})
+watch(() => fullscreenId.value && frames[fullscreenId.value]?.url, (url) => {
+  if (url) fullscreenUrl.value = url
+})
 
+function openFull(cameraId) {
+  if (!frames[cameraId]?.url) return
+  fullscreenId.value = cameraId
+}
+function closeFull() { fullscreenId.value = '' }
+function onKey(event) {
+  if (event.key === 'Escape' && fullscreenId.value) closeFull()
+}
+
+onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => {
   disposed = true
   stopAll()
+  window.removeEventListener('keydown', onKey)
 })
 
 function statOf(cameraId) {
@@ -68,8 +88,17 @@ function statOf(cameraId) {
   return {
     state: item.state || 'waiting',
     processed: Number(item.processed) || 0,
-    images: Number(item.images) || 0
+    images: Number(item.images) || 0,
+    labels: item.labels || {}
   }
+}
+
+function countText(cameraId) {
+  const labels = statOf(cameraId).labels || {}
+  const parts = Object.entries(labels)
+    .filter(([, value]) => Number(value) > 0)
+    .map(([label, value]) => `${label}×${value}`)
+  return parts.length ? parts.join(' ') : '0 目标'
 }
 
 function stateLabel(state) {
@@ -78,8 +107,14 @@ function stateLabel(state) {
 </script>
 
 <template>
-  <div class="frame-wall" :class="{ 'frame-wall--eight': cameraIds.length > 4 }">
-    <figure v-for="cameraId in cameraIds" :key="cameraId" class="frame">
+  <div class="frame-wall" :class="{ 'frame-wall--single': cameraIds.length === 1 }">
+    <figure
+      v-for="cameraId in cameraIds"
+      :key="cameraId"
+      class="frame"
+      :title="`点击放大 ${cameraId}`"
+      @click="openFull(cameraId)"
+    >
       <img v-if="frames[cameraId]?.url" :src="frames[cameraId].url" :alt="cameraId + ' 实时帧'" />
       <div v-else class="frame__empty">{{ frames[cameraId]?.error || '等待首帧…' }}</div>
       <figcaption class="frame__bar">
@@ -88,10 +123,18 @@ function stateLabel(state) {
           {{ stateLabel(statOf(cameraId).state) }}
         </span>
         <span class="frame__count" :title="`当前帧目标数 ${statOf(cameraId).processed}`">
-          {{ statOf(cameraId).processed }} 目标
+          {{ countText(cameraId) }}
         </span>
       </figcaption>
     </figure>
+
+    <div v-if="fullscreenId" class="frame-full" @click.self="closeFull">
+      <div class="frame-full__head">
+        <span>{{ fullscreenId }} · 实时帧（Esc 或点击空白处关闭）</span>
+        <button type="button" class="frame-full__close" @click="closeFull">×</button>
+      </div>
+      <img v-if="fullscreenUrl" :src="fullscreenUrl" :alt="fullscreenId + ' 全屏'" />
+    </div>
   </div>
 </template>
 
@@ -99,15 +142,11 @@ function stateLabel(state) {
 .frame-wall {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
-.frame-wall--eight {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-@media (max-width: 1280px) {
-  .frame-wall--eight { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.frame-wall--single {
+  grid-template-columns: 1fr;
 }
 
 .frame {
@@ -117,6 +156,7 @@ function stateLabel(state) {
   border-radius: 8px;
   overflow: hidden;
   background: #0c1420;
+  cursor: zoom-in;
 }
 
 .frame img {
@@ -132,7 +172,7 @@ function stateLabel(state) {
   display: grid;
   place-items: center;
   color: #8fa3b8;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .frame__bar {
@@ -140,11 +180,11 @@ function stateLabel(state) {
   inset: auto 0 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 8px;
+  gap: 10px;
+  padding: 6px 10px;
   background: rgb(0 0 0 / 55%);
   color: #fff;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
 }
 
@@ -164,5 +204,47 @@ function stateLabel(state) {
 .frame__count {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
+}
+
+.frame-full {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px;
+  background: rgb(0 0 0 / 86%);
+}
+
+.frame-full__head {
+  width: min(96vw, 1500px);
+  display: flex;
+  justify-content: space-between;
+  color: #e5e7eb;
+  font-size: 13px;
+}
+
+.frame-full__close {
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.frame-full img {
+  max-width: 96vw;
+  max-height: 86vh;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #000;
+}
+
+@media (max-width: 760px) {
+  .frame-wall { grid-template-columns: 1fr; }
 }
 </style>

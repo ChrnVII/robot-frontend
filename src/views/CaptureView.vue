@@ -90,8 +90,9 @@ const cameraOptions = computed(() => {
 })
 
 // 可用模型清单来自后端配置（models 段），与检测页共用同一份目录逻辑。
-// 采集页默认不选模型（纯录制）；选了才推理。
-const { options: modelOptions } = useModelCatalog()
+// 采集页默认不选模型（纯录制）；死鸡双视角模型（profile.inference=paired）只支持检测，这里过滤掉。
+const { options: allModelOptions } = useModelCatalog()
+const modelOptions = computed(() => (allModelOptions.value || []).filter((item) => item.profile?.inference !== 'paired'))
 
 // 选了模型才推理；不选就是纯录制（与旧「模型检测」开关等价）。
 const pipeline = computed(() => (modelCapability.value ? 'inference' : 'passthrough'))
@@ -101,6 +102,12 @@ const streamBlocked = cameraStreamBlockReason()
 const liveRunId = computed(() => task.value?.taskRunId || '')
 const liveIds = computed(() => (wantVideo.value && liveRunId.value ? (task.value?.cameraIds || []) : []))
 const liveStats = computed(() => task.value?.cameraStats || {})
+const fullLiveId = ref('')
+function openLiveFull(cameraId) { fullLiveId.value = cameraId }
+function closeLiveFull() { fullLiveId.value = '' }
+function onLiveKey(event) { if (event.key === 'Escape' && fullLiveId.value) closeLiveFull() }
+onMounted(() => window.addEventListener('keydown', onLiveKey))
+onBeforeUnmount(() => window.removeEventListener('keydown', onLiveKey))
 const modelHint = computed(() => {
   if (!modelOptions.value.length) return '未配置可用模型，当前只能只录制'
   return modelCapability.value ? '边录边推理（占 CPU）' : '只录制不推理（推荐采集时使用）'
@@ -677,16 +684,28 @@ onBeforeUnmount(() => {
             :stats="liveStats"
             :interval="1000"
           />
-          <div v-else class="capture-preview-grid" :class="{ eight: liveIds.length > 4 }">
-            <InspectionPreview
+          <div v-else class="capture-preview-grid" :class="{ single: liveIds.length === 1 }">
+            <div
               v-for="id in liveIds"
               :key="liveRunId + ':' + id"
-              :task-run-id="liveRunId"
-              :camera-id="id"
-            />
+              class="capture-preview-cell"
+              :title="`点击放大 ${id}`"
+              @click="openLiveFull(id)"
+            >
+              <InspectionPreview :task-run-id="liveRunId" :camera-id="id" />
+            </div>
           </div>
         </template>
         <el-empty v-else description="开始采集后，这里显示勾选路数的实时画面" :image-size="60" />
+        <div v-if="fullLiveId && !streamBlocked" class="capture-preview-full" @click.self="closeLiveFull">
+          <div class="capture-preview-full__head">
+            <span>{{ fullLiveId }} · 实时画面（Esc 或点击空白处关闭）</span>
+            <button type="button" class="capture-preview-full__close" @click="closeLiveFull">×</button>
+          </div>
+          <div class="capture-preview-full__body">
+            <InspectionPreview :task-run-id="liveRunId" :camera-id="fullLiveId" />
+          </div>
+        </div>
       </section>
     </AsyncSection>
 
@@ -710,15 +729,53 @@ onBeforeUnmount(() => {
 .capture-preview-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
-.capture-preview-grid.eight {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+.capture-preview-grid.single {
+  grid-template-columns: 1fr;
 }
 
-@media (max-width: 1280px) {
-  .capture-preview-grid.eight { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.capture-preview-cell {
+  cursor: zoom-in;
+}
+
+.capture-preview-full {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px;
+  background: rgb(0 0 0 / 86%);
+}
+
+.capture-preview-full__head {
+  width: min(96vw, 1500px);
+  display: flex;
+  justify-content: space-between;
+  color: #e5e7eb;
+  font-size: 13px;
+}
+
+.capture-preview-full__close {
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.capture-preview-full__body {
+  width: min(96vw, 1500px);
+}
+
+@media (max-width: 760px) {
+  .capture-preview-grid { grid-template-columns: 1fr; }
 }
 
 .capture-alert {
