@@ -71,3 +71,8 @@ export function cancelCloudUpload(uploadId) {
 export function restartCloudAgent() {
   return request({ url: `${BASE}/restart`, method: 'post' })
 }
+
+/** 立即请求平台全量同步本机共享根目录（只增不删，已传未变大文件自动跳过）。 */
+export function syncToCloudNow() {
+  return request({ url: `${BASE}/sync`, method: 'post' })
+}

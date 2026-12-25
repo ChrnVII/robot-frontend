@@ -14,7 +14,7 @@ import {
   activateCloudCredential, cancelCloudEnroll, cancelCloudUpload, deleteCloudCredential,
   getCloudLogs, getCloudStatus, pauseCloud, putCloudCredential, reconnectCloud,
   reloadCloudConfig, restartCloudAgent, resumeCloud, rotateCloudToken, startCloudEnroll,
-  updateCloudConfig
+  syncToCloudNow, updateCloudConfig
 } from '@/api/cloudLink'
 import { unwrap } from '@/api/envelope'
 import { getErrorMessage } from '@/utils/request'
@@ -139,6 +139,10 @@ async function action(name, task, successText) {
 
 function saveConfig() {
   action('save', () => updateCloudConfig({ ...configForm }), '配置已写入并应用')
+}
+
+function syncNow() {
+  action('sync-now', () => syncToCloudNow(), '已提交同步请求，可在平台「文件同步」页查看进度')
 }
 
 function reloadConfig() {
@@ -326,6 +330,15 @@ onBeforeUnmount(() => {
           {{ status?.paused ? '恢复接入' : '暂停接入' }}
         </el-button>
         <el-button :icon="Link" :disabled="agentDown || busy !== ''" @click="reconnect">重新连接</el-button>
+        <el-button
+          type="primary"
+          plain
+          :icon="Refresh"
+          :loading="busy === 'sync-now'"
+          :disabled="agentDown || busy !== '' || status?.paused"
+          title="将共享根目录全量同步到平台（含视频，只增不删）"
+          @click="syncNow"
+        >立即同步共享目录</el-button>
         <el-button type="danger" plain :disabled="agentDown || busy !== ''" @click="restartProcess">
           重启进程
         </el-button>

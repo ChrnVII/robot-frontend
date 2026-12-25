@@ -24,6 +24,7 @@ import {
   openInspectionFolder, startInspection, stopInspection
 } from '@/api/inspection'
 import { getActiveAudioRecording, startAudioRecording, stopAudioRecording } from '@/api/audio'
+import { syncToCloudNow } from '@/api/cloudLink'
 import { listCameras } from '@/api/cameras'
 import { cameraStreamBlockReason } from '@/api/cameraStream'
 import { unwrap } from '@/api/envelope'
@@ -36,6 +37,8 @@ const DURATION_PRESETS = [1, 5, 10, 30]
 const POLL_INTERVAL = 2000
 
 const media = ref('both')                        // video / both / audio
+const syncAfterFinish = ref(false)
+const syncBusy = ref(false)
 const selected = ref([])
 // 检测模型：'' = 只录制不推理（默认，省 CPU）；其余为 configs/*.yaml 里启用的模型能力名。
 // 是否跑模型由这里决定，不再单独放一个 pipeline 开关——两个开关会互相矛盾。
@@ -303,6 +306,19 @@ function stopPolling() {
   pollTimer = null
 }
 
+async function syncNow() {
+  if (syncBusy.value) return
+  syncBusy.value = true
+  try {
+    await syncToCloudNow()
+    ElMessage.success('已提交同步请求，可在平台「文件同步」页查看进度')
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error))
+  } finally {
+    syncBusy.value = false
+  }
+}
+
 async function start() {
   if (wantVideo.value && !selected.value.length) {
     ElMessage.warning('请至少选择一个摄像头')
@@ -331,7 +347,8 @@ async function start() {
         // 硬解不可用时后端要额外解码出帧图（只多花解码，不改变录制行为）。
         liveFrames: Boolean(streamBlocked),
         // 只录制时不传能力名，避免后端校验一个没被使用的模型。
-        capability: modelCapability.value || undefined
+        capability: modelCapability.value || undefined,
+        syncAfterFinish: Boolean(wantVideo.value && syncAfterFinish.value)
       }), {})
       if (!value?.taskRunId) throw new Error('后端未返回任务编号')
       startedTask = value
@@ -561,6 +578,13 @@ onBeforeUnmount(() => {
               <el-input v-model="taskName" maxlength="40" show-word-limit placeholder="例如 3号舍东侧噪声" />
             </el-form-item>
 
+            <el-form-item label="结束同步">
+              <div>
+                <el-checkbox v-model="syncAfterFinish" :disabled="!wantVideo">结束后立即同步共享目录到云端</el-checkbox>
+                <div class="field-hint">{{ wantVideo ? '全量同步含录像，已传过且未变化的大文件自动跳过' : '仅声音采集不走巡检任务，可点下方「立即同步」手动触发' }}</div>
+              </div>
+            </el-form-item>
+
             <div class="capture-actions">
               <el-button
                 type="primary"
@@ -579,6 +603,13 @@ onBeforeUnmount(() => {
                 :disabled="!running"
                 @click="stop"
               >结束采集</el-button>
+              <el-button
+                size="large"
+                :icon="Refresh"
+                :loading="syncBusy"
+                :disabled="syncBusy"
+                @click="syncNow"
+              >立即同步到云端</el-button>
             </div>
           </el-form>
         </section>

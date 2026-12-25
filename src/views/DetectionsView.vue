@@ -12,6 +12,7 @@ import { captureMedia, captureSnapshots, getInspectionStatus, getInspectionStatu
   listInspectionTasks, generateInspectionReport, inspectionReportUrl, updateEventCage,
   generateInspectionCompare, inspectionCompareUrl } from '@/api/inspection'
 import { listMediaAssets, loadAudioUrl, loadImageUrl, downloadMediaAsset } from '@/api/media'
+import { syncToCloudNow } from '@/api/cloudLink'
 import { useModelCatalog } from '@/composables/useModelCatalog'
 import { openLocalFolder } from '@/utils/localFolder'
 
@@ -27,6 +28,8 @@ const form = reactive({ taskName: '实时检测', durationSeconds: 0 })
 const { runtime, options: modelOptions, defaultCapability, labelOf, profileOf, load: loadCatalog } = useModelCatalog()
 // 本次任务用哪个模型：空表示交给后端 default_capability。
 const capability = ref('')
+const syncAfterFinish = ref(false)
+const syncBusy = ref(false)
 const task = ref({ state: 'idle', cameraIds: [] })
 const busy = ref('')
 const restoring = ref(true)
@@ -316,6 +319,19 @@ function stopStatusChannel() {
   if (statusRetryTimer) { window.clearTimeout(statusRetryTimer); statusRetryTimer = null }
   if (statusWatchdog) { window.clearInterval(statusWatchdog); statusWatchdog = null }
 }
+async function syncNow() {
+  if (syncBusy.value) return
+  syncBusy.value = true
+  try {
+    await syncToCloudNow()
+    ElMessage.success('已提交同步请求，可在平台「文件同步」页查看进度')
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error))
+  } finally {
+    syncBusy.value = false
+  }
+}
+
 async function start() {
   if (active.value || busy.value || restoring.value) return
   if (!selected.value.length || selected.value.length > 8) return ElMessage.warning('请选择 1 至 8 路摄像头')
@@ -327,6 +343,7 @@ async function start() {
       durationSeconds: form.durationSeconds,
       // 检测只取帧：不录像、不向浏览器推视频流，结果只落结果图。
       pipeline: 'frames',
+      syncAfterFinish: syncAfterFinish.value,
       capability: capability.value || undefined }), {})
     if (!value.taskRunId) throw new Error('后端未返回任务编号')
     task.value = { state: 'starting', cameraIds: [...selected.value], ...value }
@@ -758,6 +775,9 @@ onBeforeUnmount(() => {
           </el-form-item>
           <el-form-item label="任务名"><el-input v-model="form.taskName" maxlength="80" show-word-limit /></el-form-item>
           <el-form-item label="运行时长（秒，0 表示持续运行）"><el-input-number v-model="form.durationSeconds" :min="0" :max="86400" /></el-form-item>
+          <el-form-item label="云端同步">
+            <el-checkbox v-model="syncAfterFinish">检测结束后立即同步共享目录到云端</el-checkbox>
+          </el-form-item>
         </el-form>
         <p v-if="activeModel" class="config-note">
           模型：{{ activeModel.label }} · {{ activeModel.value }}
@@ -770,6 +790,7 @@ onBeforeUnmount(() => {
         <div class="controls">
           <el-button type="primary" :icon="VideoPlay" :loading="busy === 'start'" :disabled="active || restoring || Boolean(statusError)" @click="start">启动检测</el-button>
           <el-button :icon="VideoPause" :loading="busy === 'stop'" :disabled="!active || task.state === 'stopping'" @click="stop">停止检测</el-button>
+          <el-button :loading="syncBusy" title="立即将共享根目录全量同步到平台" @click="syncNow">立即同步到云端</el-button>
           <el-tag :type="task.state === 'failed' ? 'danger' : active ? 'success' : 'info'">{{ stateLabel }}</el-tag>
         </div>
         <p v-if="task.taskRunId" class="config-note">{{ task.taskName || form.taskName }} · 已检测 {{ task.processed || 0 }} 帧 · 阳性 {{ task.positive || 0 }} 帧</p>
