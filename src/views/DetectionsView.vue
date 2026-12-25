@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Camera, DataAnalysis, Document, FolderOpened, Microphone, VideoPlay, VideoPause } from '@element-plus/icons-vue'
+import { Camera, DataAnalysis, Document, FolderOpened, Microphone, Refresh, VideoPlay, VideoPause } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import CameraPicker from '@/components/CameraPicker.vue'
 import FrameWall from '@/components/FrameWall.vue'
