@@ -90,9 +90,9 @@ const cameraOptions = computed(() => {
 })
 
 // 可用模型清单来自后端配置（models 段），与检测页共用同一份目录逻辑。
-// 采集页默认不选模型（纯录制）；死鸡双视角模型（profile.inference=paired）只支持检测，这里过滤掉。
+// 采集页默认不选模型（纯录制）；成组检测模型（死鸡下视角，saveStrategy=group）只支持检测，这里过滤掉。
 const { options: allModelOptions } = useModelCatalog()
-const modelOptions = computed(() => (allModelOptions.value || []).filter((item) => item.profile?.inference !== 'paired'))
+const modelOptions = computed(() => (allModelOptions.value || []).filter((item) => item.profile?.saveStrategy !== 'group'))
 
 // 选了模型才推理；不选就是纯录制（与旧「模型检测」开关等价）。
 const pipeline = computed(() => (modelCapability.value ? 'inference' : 'passthrough'))
