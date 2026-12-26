@@ -89,12 +89,15 @@ function statOf(cameraId) {
     state: item.state || 'waiting',
     processed: Number(item.processed) || 0,
     images: Number(item.images) || 0,
+    detect: item.detect !== false,
     labels: item.labels || {}
   }
 }
 
 function countText(cameraId) {
-  const labels = statOf(cameraId).labels || {}
+  const stat = statOf(cameraId)
+  if (!stat.detect) return '未启用检测'
+  const labels = stat.labels || {}
   const parts = Object.entries(labels)
     .filter(([, value]) => Number(value) > 0)
     .map(([label, value]) => `${label}×${value}`)
@@ -103,6 +106,12 @@ function countText(cameraId) {
 
 function stateLabel(state) {
   return { live: '检测中', waiting: '连接中', down: '已停用' }[state] || '未知'
+}
+
+function stateLabelFor(cameraId) {
+  const stat = statOf(cameraId)
+  if (!stat.detect) return stat.state === 'live' ? '实时' : stateLabel(stat.state)
+  return stateLabel(stat.state)
 }
 </script>
 
@@ -120,7 +129,7 @@ function stateLabel(state) {
       <figcaption class="frame__bar">
         <span class="frame__id">{{ cameraId }}</span>
         <span class="frame__state" :class="`is-${statOf(cameraId).state}`">
-          {{ stateLabel(statOf(cameraId).state) }}
+          {{ stateLabelFor(cameraId) }}
         </span>
         <span class="frame__count" :title="`当前帧目标数 ${statOf(cameraId).processed}`">
           {{ countText(cameraId) }}
