@@ -20,6 +20,7 @@ const AUDIO_DURATION = 10
 
 const TASK_KEY = 'inspection-robot.active-inspection'
 const SELECTION_KEY = 'inspection-robot.selected-cameras'
+const CAPABILITY_KEY = 'inspection-robot.model-capability'
 const cameras = ref(Array.from({ length: 8 }, (_, index) => ({ id: 'cam' + String(index + 1).padStart(2, '0'), label: '摄像头 ' + (index + 1) })))
 const selected = ref(['cam01'])
 const form = reactive({ taskName: '实时检测', durationSeconds: 0 })
@@ -651,6 +652,10 @@ watch(active, (value, previous) => {
     }, 3000)
   }
 })
+// 记住用户选择的模型：切回检测界面时不再重置为默认鸡头。
+watch(capability, (value) => {
+  try { localStorage.setItem(CAPABILITY_KEY, value || '') } catch { /* 存储不可用忽略 */ }
+})
 
 onMounted(async () => {
   window.addEventListener('keydown', onShutterKey)
@@ -674,7 +679,12 @@ onMounted(async () => {
   // 模型目录异步到货后再定默认值：defaultCapability 是 computed，会跟着 options 更新。
   await loadCatalog()
   if (disposed) return
-  capability.value = defaultCapability.value
+  // 默认模型只在系统首次打开（无缓存）时落到 default_capability（鸡头）；
+  // 之后记住用户上次选择，切回本界面不再重置为鸡头。
+  const savedCapability = localStorage.getItem(CAPABILITY_KEY)
+  capability.value = (savedCapability && modelOptions.value.some(item => item.value === savedCapability))
+    ? savedCapability
+    : defaultCapability.value
   restoring.value = false
   // 先取一次完整状态，再订阅推送：刷新页面后能立刻看到当前进度。
   if (task.value.taskRunId) {

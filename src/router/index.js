@@ -54,6 +54,12 @@ const routes = [
     redirect: (to) => ({ path: '/devices', query: { ...to.query, tab: 'agv' } })
   },
   {
+    path: '/chassis', // 底盘巡检（9101 控制台，经平台白名单代理）
+    name: 'chassis',
+    meta: { title: '底盘巡检' },
+    component: () => import('../views/ChassisView.vue')
+  },
+  {
     path: '/track', // 底盘循迹（独立后端）
     name: 'track',
     meta: { title: '底盘循迹' },

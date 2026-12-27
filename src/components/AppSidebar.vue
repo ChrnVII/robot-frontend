@@ -67,6 +67,8 @@ syncSidebarFlag(collapsed.value)
 
 // 底盘循迹对接的是独立后端，不属于 dashboard 模块，单独挂在「设备控制」组。
 const TRACK_NAV_ITEM = { key: 'track', path: '/track', label: '底盘循迹' }
+// 底盘巡检（9101 控制台）：与 track 同款独立入口，排在底盘循迹之前。
+const CHASSIS_NAV_ITEM = { key: 'chassis', path: '/chassis', label: '底盘巡检' }
 
 const navigation = computed(() => {
   const items = [
@@ -76,6 +78,7 @@ const navigation = computed(() => {
       path: module.path,
       label: module.label
     })),
+    CHASSIS_NAV_ITEM,
     TRACK_NAV_ITEM
   ].map((item) => ({
     ...item,

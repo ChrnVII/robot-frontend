@@ -9,6 +9,7 @@
 //      代理层用 cookiePathRewrite 把 9100 的会话 Cookie 限制在 /track-api 作用域，
 //      因此不会再出现「该 Cookie 被带到主应用请求上导致 403」的问题。
 import axios from 'axios'
+import { chassisApi } from '@/api/chassis'
 
 // 生产部署可在此注入同源路径（如 /track-api）或反向代理地址；不配置时默认走开发代理前缀。
 const TRACK_SERVER_URL = import.meta.env.VITE_TRACK_SERVER_URL || '/track-api'
@@ -50,6 +51,13 @@ export default {
       messageError: false,
       lastUpdate: null,
       pollTimer: null,
+      // 9101 底盘安全状态（只读，经平台代理 /api/v1/chassis/status；与 9100 循迹互不影响）
+      safety: { loaded: false, reachable: false, status: null, at: 0, clock: 0, error: '', lastUpdateText: '未读取' },
+      safetyTimer: null,
+      strongStopping: false,
+      strongStopMessage: '',
+      strongStopError: false,
+      isDisposed: false,
       pendingAction: '',
       pendingTimer: null,
       pendingStableCount: 0,
@@ -144,14 +152,45 @@ export default {
     canClear: function () { return false },
     lastUpdateText: function () {
       return this.lastUpdate ? this.lastUpdate.toLocaleTimeString() : '未更新'
+    },
+    safetyFresh: function () {
+      // 依赖 safety.clock（每次轮询/隐藏时刷新），让 3.5s 过期判定随时间重算
+      return this.safety.loaded && this.safety.reachable && this.safety.at > 0 &&
+        (this.safety.clock - this.safety.at) < 3500
+    },
+    safetyView: function () {
+      var confirmed = this.safetyFresh
+      var s = this.safety.status || {}
+      var unknown = {text: '无法确认', tone: 'warn'}
+      var connection = !confirmed ? unknown : (s.chassisConnected === true ? {text: '已连接', tone: 'ok'}
+        : (s.chassisConnected === false ? {text: '连接异常', tone: 'bad'} : {text: '未接入', tone: 'warn'}))
+      var emergency = !confirmed ? unknown : (s.ioStatus === 'EMERGENCY' ? {text: '已按下', tone: 'bad'}
+        : (s.ioStatus === 'NORMAL' ? {text: '未按下', tone: 'ok'} : {text: '未知', tone: 'warn'}))
+      var obstacle = !confirmed ? unknown : (s.obstacleDetected === true ? {text: '有障碍', tone: 'bad'}
+        : (s.obstacleDetected === false ? {text: '无障碍', tone: 'ok'} : {text: '未接入', tone: 'warn'}))
+      var runMap = {Idle: {text: '空闲', tone: 'ok'}, Running: {text: '运行中', tone: 'warn'}, Error: {text: '异常', tone: 'bad'}}
+      var run = !confirmed ? unknown : (runMap[s.now] || {text: '未知', tone: 'warn'})
+      var faultCode = !confirmed ? '无法确认'
+        : (s.errCode === undefined || s.errCode === null || s.errCode === '' ? '未接入' : String(s.errCode))
+      var reason = confirmed && typeof s.reason === 'string' ? s.reason.trim() : ''
+      return {
+        connection: connection, emergency: emergency, obstacle: obstacle, run: run,
+        faultCode: faultCode, reason: reason,
+        stale: this.safety.loaded && this.safety.reachable && !confirmed
+      }
     }
   },
   mounted: function () {
     this.setMessage('请先登录自有控制服务', false)
     this.restoreSession()
+    this.startSafetyPolling()
+    document.addEventListener('visibilitychange', this.onSafetyVisibility)
   },
   beforeUnmount: function () {
+    this.isDisposed = true
     if (this.pollTimer) clearInterval(this.pollTimer)
+    if (this.safetyTimer) clearTimeout(this.safetyTimer)
+    document.removeEventListener('visibilitychange', this.onSafetyVisibility)
   },
   methods: {
     activateSession: function (data) {
@@ -437,6 +476,81 @@ export default {
       if (!confirm('确认结束当前循迹任务吗？结束后机器人不会继续执行当前路线。')) return
       this.command('end', {taskId: this.selectedTask.taskId}, '结束任务', 'end')
     },
+    startSafetyPolling: function () {
+      if (this.safetyTimer) clearTimeout(this.safetyTimer)
+      this.pollSafety()
+    },
+    onSafetyVisibility: function () {
+      // 从后台回到前台立即刷一次，不等 2s 节拍
+      if (!document.hidden && !this.isDisposed) this.getSafetyStatus()
+    },
+    pollSafety: function () {
+      var self = this
+      if (self.isDisposed) return
+      var next = function () { self.pollSafety() }
+      self.safety.clock = Date.now()
+      if (document.hidden) {
+        self.safetyTimer = setTimeout(next, 2000)
+        return
+      }
+      self.getSafetyStatus().then(function () {
+        if (!self.isDisposed) self.safetyTimer = setTimeout(next, 2000)
+      })
+    },
+    getSafetyStatus: function () {
+      var self = this
+      self.safety.clock = Date.now()
+      return chassisApi.status(5000).then(function (res) {
+        self.safety.clock = Date.now()
+        var body = res.body || {}
+        if (res.ok && body.ok === true && body.status && typeof body.status === 'object') {
+          self.safety.status = body.status
+          self.safety.at = Date.now()
+          self.safety.reachable = true
+          self.safety.loaded = true
+          self.safety.error = ''
+          self.safety.lastUpdateText = new Date().toLocaleTimeString()
+        } else {
+          var detail = body.message || res.error || (res.status ? 'HTTP ' + res.status : '状态读取失败')
+          throw new Error(detail)
+        }
+      }).catch(function (error) {
+        self.safety.clock = Date.now()
+        self.safety.reachable = false
+        self.safety.loaded = true
+        self.safety.status = null
+        self.safety.error = (error && error.message) || '状态读取失败'
+        self.safety.lastUpdateText = '读取失败'
+      })
+    },
+    forceStop9101: function () {
+      var self = this
+      if (self.strongStopping) return
+      if (!confirm('确认通过 9101 底盘服务强制停止机器人吗？\n这是兜底停止通道（与“结束任务”不同）；软件停止不能代替车身实体急停。')) return
+      self.strongStopping = true
+      self.strongStopMessage = '正在发送强制停止命令…'
+      self.strongStopError = false
+      chassisApi.control({ command: 'stop' }).then(function (res) {
+        var body = res.body || {}
+        if (res.status === 409) {
+          self.strongStopMessage = '底盘拒绝了停止命令，请现场确认。'
+          self.strongStopError = true
+          self.addLog('9101 强制停止被拒绝')
+        } else if (!res.ok || body.ok !== true || body.command !== 'stop') {
+          self.strongStopMessage = '停止结果无法确认，请立即现场检查，必要时按车身实体急停。'
+          self.strongStopError = true
+          self.addLog('9101 强制停止结果未确认')
+        } else {
+          self.strongStopMessage = '9101 停止命令已接受，请观察机器人是否停稳。'
+          self.strongStopError = false
+          self.addLog('已下发 9101 强制停止')
+        }
+      }).catch(function () {
+        self.strongStopMessage = '停止结果无法确认，请立即现场检查，必要时按车身实体急停。'
+        self.strongStopError = true
+        self.addLog('9101 强制停止请求失败')
+      }).then(function () { self.strongStopping = false })
+    },
     handleUnauthorized: function (error) {
       if (error && error.response && error.response.status === 401) {
         this.authenticated = false
@@ -509,6 +623,34 @@ export default {
         <div class="alert">
             <i class="fa fa-shield"></i>
             <div>现场操作前请确认路线和周围环境安全。相对移动使用商家软件坐标控制距离，不能替代 RFID 或其他绝对位置标记。</div>
+        </div>
+
+        <div class="panel safety-panel" aria-live="polite">
+            <div class="panel-header">
+                <h3>底盘安全状态（9101 · 只读）</h3>
+                <small>{{ safety.lastUpdateText }}</small>
+            </div>
+            <div class="panel-body">
+                <div class="safety-items">
+                    <span class="safety-item">连接 <strong :class="'tone-' + safetyView.connection.tone">{{ safetyView.connection.text }}</strong></span>
+                    <span class="safety-item">急停 <strong :class="'tone-' + safetyView.emergency.tone">{{ safetyView.emergency.text }}</strong></span>
+                    <span class="safety-item">障碍 <strong :class="'tone-' + safetyView.obstacle.tone">{{ safetyView.obstacle.text }}</strong></span>
+                    <span class="safety-item">运行状态 <strong :class="'tone-' + safetyView.run.tone">{{ safetyView.run.text }}</strong></span>
+                    <span class="safety-item">故障码 <strong>{{ safetyView.faultCode }}</strong></span>
+                </div>
+                <div v-if="safety.loaded && !safety.reachable" class="message error" style="margin-top:10px">
+                    <i class="fa fa-exclamation-circle"></i> 底盘巡检服务（9101）安全状态读取失败{{ safety.error ? '：' + safety.error : '' }}。不影响循迹操作；“强制停止（9101）”结果以现场为准。
+                </div>
+                <div v-else-if="safetyView.stale" class="message error" style="margin-top:10px">
+                    <i class="fa fa-exclamation-circle"></i> 9101 状态超过 3.5 秒未更新，当前安全状态无法确认。
+                </div>
+                <div v-else-if="safetyView.reason" class="message" style="margin-top:10px">
+                    <i class="fa fa-info-circle"></i> 9101 上报原因：{{ safetyView.reason }}
+                </div>
+                <div class="safety-note">
+                    仅只读展示 9101 底盘状态，供循迹前确认安全条件；急停或障碍异常时请勿启动循迹。软件停止不能代替车身实体急停。
+                </div>
+            </div>
         </div>
 
         <div class="layout">
@@ -634,7 +776,14 @@ export default {
                             <button class="control-button btn-pause" type="button" :disabled="true" title="等待底层协议确认"><i class="fa fa-pause-circle"></i>暂停（待接入）</button>
                             <button class="control-button btn-resume" type="button" :disabled="true" title="等待底层协议确认"><i class="fa fa-play-circle"></i>恢复（待接入）</button>
                             <button class="control-button btn-end" type="button" @click="endTask" :disabled="!canEnd || busy"><i class="fa fa-stop-circle"></i>结束任务</button>
+                            <button class="control-button btn-force-stop" type="button" :disabled="strongStopping" @click="forceStop9101"><i class="fa" :class="strongStopping ? 'fa-spinner fa-spin' : 'fa-stop-circle'"></i>{{ strongStopping ? '发送中…' : '强制停止（9101）' }}</button>
                             <button class="control-button btn-clear" type="button" :disabled="true" title="第一阶段暂未接入"><i class="fa fa-wrench"></i>故障清除（待接入）</button>
+                        </div>
+                        <div v-if="strongStopMessage" class="message" :class="{error: strongStopError}" style="margin-top:10px" role="status">
+                            <i class="fa" :class="strongStopError ? 'fa-exclamation-circle' : 'fa-info-circle'"></i> {{ strongStopMessage }}
+                        </div>
+                        <div class="safety-note">
+                            “强制停止（9101）”是兜底通道（调用 9101 /api/control stop），不替代“结束任务”；软件停止不能代替车身实体急停。
                         </div>
 
                         <div class="status-strip" :class="statusClass">
@@ -1072,6 +1221,29 @@ html[data-sidebar="collapsed"] .auth-mask {
     background: var(--warn-bg);
 }
 .btn-clear:hover:not(:disabled) { filter: brightness(0.97); }
+.btn-force-stop {
+    color: var(--danger-ink);
+    border-color: var(--red);
+    background: var(--danger-bg);
+}
+.btn-force-stop:hover:not(:disabled) { filter: brightness(0.97); }
+.safety-panel .safety-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 20px;
+    font-size: 13px;
+}
+.safety-item { color: var(--muted); }
+.safety-item strong { color: var(--ink); margin-left: 4px; }
+.safety-item strong.tone-ok { color: var(--green); }
+.safety-item strong.tone-warn { color: var(--amber); }
+.safety-item strong.tone-bad { color: var(--red); }
+.safety-note {
+    margin: 10px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.7;
+}
 
 .motion-field label,
 .motion-summary span {

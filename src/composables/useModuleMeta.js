@@ -23,6 +23,7 @@ export const MODULE_META = {
   cam: { icon: VideoCamera, group: 'device' },
   devices: { icon: Operation, group: 'device' },
   track: { icon: Guide, group: 'device' },
+  chassis: { icon: Van, group: 'device' },
   tasks: { icon: Document, group: 'data' },
   alerts: { icon: Bell, group: 'data' },
   settings: { icon: Setting, group: 'ops' },
