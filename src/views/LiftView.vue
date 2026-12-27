@@ -159,13 +159,16 @@ async function refreshStatus() {
   })
 }
 
+let disposed = false
 onMounted(async () => {
   await load()
+  if (disposed) return
   startPolling()
   document.addEventListener('visibilitychange', handleVisibility)
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   stopPolling()
   document.removeEventListener('visibilitychange', handleVisibility)
 })

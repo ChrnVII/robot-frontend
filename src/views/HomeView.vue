@@ -230,7 +230,7 @@ onMounted(() => {
   load()
   startTimer()
   startTick()
-  activeInspection.start()
+  activeInspection.refresh()
   document.addEventListener('visibilitychange', handleVisibility)
 })
 
@@ -238,7 +238,6 @@ onBeforeUnmount(() => {
   stopTimer()
   if (tickTimer) window.clearInterval(tickTimer)
   tickTimer = null
-  activeInspection.stop()
   document.removeEventListener('visibilitychange', handleVisibility)
 })
 

@@ -1,4 +1,5 @@
 <script setup>
+import { useFields } from '@/composables/usePageState'
 // 云端接入：cloud-agent 的全部人工操作都收敛在这一页。
 //
 // 这个页面不是"只读监控"：改云端地址、共享目录、并发数，发起/取消注册，
@@ -44,6 +45,8 @@ const logsPaused = ref(false)
 const autoScroll = ref(true)
 const levelFilter = ref('DEBUG')
 const logBox = ref(null)
+useFields('cloud:logs', { logsPaused, autoScroll, levelFilter })
+let pageGone = false
 
 const configForm = reactive({})
 const configSnapshot = ref({})
@@ -300,11 +303,13 @@ onMounted(async () => {
   syncConfigForm(null)
   await refreshStatus({ silent: true })
   await refreshLogs()
+  if (pageGone) return
   statusTimer = setInterval(() => refreshStatus({ silent: true }), 3000)
   logTimer = setInterval(refreshLogs, 2000)
 })
 
 onBeforeUnmount(() => {
+  pageGone = true
   clearInterval(statusTimer)
   clearInterval(logTimer)
 })

@@ -1,4 +1,5 @@
 <script setup>
+import { usePageState } from '@/composables/usePageState'
 // 球形摄像头：实时画面、分段录像、云台控制、预置点管理和抓图。
 //
 // 实时画面走低延迟链路（WebSocket + WebCodecs 硬解，见 composables/useCameraStream.js）：
@@ -45,7 +46,9 @@ const PTZ_DIRECTIONS = [
 ]
 
 const presets = ref([])
-const currentPresetId = ref(null)
+const memory = usePageState()
+const currentPresetId = ref(memory.read('camera').preset ?? null)
+watch(currentPresetId, preset => memory.save('camera', { preset }))
 const speed = ref(30)
 const frameSrc = ref('')
 let framePending = false

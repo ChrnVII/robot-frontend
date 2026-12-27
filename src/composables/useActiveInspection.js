@@ -3,20 +3,23 @@
 // 为什么需要：inspection-worker 里 `_thread` 非空就拒绝第二个 start（后端已映射成
 // 409 TASK_BUSY）。前端如果不显示"正在跑什么"，用户在检测页跑着的时候去点采集，
 // 只会看到一个失败提示，误以为系统坏了。状态在 worker 进程里，刷新页面不会丢。
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, inject, provide, onBeforeUnmount, ref } from 'vue'
 import { getActiveInspection } from '@/api/inspection'
 import { unwrap } from '@/api/envelope'
 import { getErrorMessage } from '@/utils/request'
 
 const POLL_INTERVAL = 5000
 
+const key = Symbol('activeInspection')
 export function useActiveInspection() {
+  const shared = inject(key, null)
+  if (shared) return shared
   const task = ref(null)          // null / { taskRunId, state, taskName, outputDir, startedAt, ... }
   const error = ref('')
   const loading = ref(false)
 
   let timer = null
-  let pending = false
+  let pending = null
   let disposed = false
 
   const taskRunId = computed(() => String(task.value?.taskRunId || ''))
@@ -33,12 +36,16 @@ export function useActiveInspection() {
     return Math.max(0, Math.round((Date.now() - started) / 1000))
   })
 
-  async function refresh() {
-    if (pending || disposed) return null
-    pending = true
+  function refresh() {
+    if (disposed) return Promise.resolve(null)
+    if (!pending) pending = readTask().finally(() => { pending = null })
+    return pending
+  }
+  async function readTask() {
     loading.value = true
     try {
       const value = unwrap(await getActiveInspection(), {}) || {}
+      if (disposed) return null
       // idle 也返回对象（{state:'idle'}），统一收敛成 null 更好用。
       task.value = value.state && value.state !== 'idle' && value.taskRunId ? value : null
       error.value = ''
@@ -48,7 +55,6 @@ export function useActiveInspection() {
       error.value = getErrorMessage(reason, '读取当前任务失败')
       return task.value
     } finally {
-      pending = false
       loading.value = false
     }
   }
@@ -74,5 +80,7 @@ export function useActiveInspection() {
 
   onBeforeUnmount(dispose)
 
-  return { task, taskRunId, state, busy, elapsedSeconds, error, loading, refresh, start, stop }
+  const api = { task, taskRunId, state, busy, elapsedSeconds, error, loading, refresh, start, stop }
+  provide(key, api)
+  return api
 }

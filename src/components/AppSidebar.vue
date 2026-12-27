@@ -27,6 +27,7 @@ const props = defineProps({
   estopBusy: { type: Boolean, default: false },
   // 当前正在跑的检测/采集任务（null 表示空闲）。巡检域只有一个槽位，
   // 侧栏常驻显示它，用户在任何页面都知道"现在有东西在跑"。
+  resolveLink: { type: Function, default: path => path },
   activeTask: { type: Object, default: null }
 })
 
@@ -186,7 +187,7 @@ const alertActionLabel = computed(() => {
             :show-after="150"
           >
             <RouterLink
-              :to="item.path"
+              :to="resolveLink(item.path)"
               class="nav-item"
               :class="{ 'nav-item--active': isActive(item.path) }"
               :aria-current="isActive(item.path) ? 'page' : undefined"
@@ -207,7 +208,7 @@ const alertActionLabel = computed(() => {
 
     <div class="sidebar-footer">
       <!-- 正在采集/检测：常驻一行，点进手动采集页看进度。 -->
-      <RouterLink v-if="activeTask" to="/capture" class="running-line" :title="activeHint">
+      <RouterLink v-if="activeTask" :to="activeTask.pipeline === 'frames' ? '/detect' : '/capture'" class="running-line"  :title="activeHint">
         <span class="running-dot" aria-hidden="true" />
         <span class="running-text">{{ activeHint }}</span>
       </RouterLink>

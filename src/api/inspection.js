@@ -280,11 +280,11 @@ export function generateInspectionReport(folder) {
   return request({ url: `/api/v1/inspections/tasks/${encodeURIComponent(folder)}/report`, method: 'post' })
 }
 
-export function updateEventCage(folder, eventId, cageNumber) {
+export function updateEventCage(folder, eventId, cageNumber, revision, reason) {
   return request({
     url: `/api/v1/inspections/tasks/${encodeURIComponent(folder)}/events/${encodeURIComponent(eventId)}/cage`,
     method: 'put',
-    data: { cageNumber }
+    data: { cageNumber, revision, reason }
   })
 }
 

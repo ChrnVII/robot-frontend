@@ -3,7 +3,8 @@
 // 导航项与 api/dashboard.js 的模块定义同源，新增页面只需改一处；
 // 侧栏的在线状态由 usePlatformStatus 轮询得到，不再是"挂载时查一次"的假灯。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { RouterView } from 'vue-router'
+import { providePageState, useNavigationMemory } from '@/composables/usePageState'
+import { RouterView, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { Refresh } from '@element-plus/icons-vue'
@@ -16,6 +17,9 @@ import { emergencyStop, resetEmergency } from '@/api/safety'
 import { unwrap } from '@/api/envelope'
 
 const platform = usePlatformStatus()
+const { generation, current } = providePageState(platform)
+const main = ref(null)
+const navigation = useNavigationMemory(useRouter(), main, generation, current)
 
 // 巡检域只有一个任务槽位：外壳层持续感知"正在跑什么"，侧栏常驻提示。
 // 放在这里而不是各页面各查一次，避免检测页/采集页各写一套而状态不一致。
@@ -161,6 +165,7 @@ async function retry() {
   <el-config-provider :locale="zhCn">
     <div class="app-shell">
     <AppSidebar
+      :resolve-link="navigation.link"
       :status="platform.status"
       :status-text="platform.statusText"
       :status-hint="platform.statusHint"
@@ -174,7 +179,7 @@ async function retry() {
       @estop-reset="handleEstopReset"
     />
 
-    <section class="app-main">
+    <section ref="main" class="app-main">
       <div v-if="banner" class="offline-banner" :class="`offline-banner--${banner.tone}`" role="alert">
         <span class="offline-banner__dot" aria-hidden="true" />
         <span class="offline-banner__text" :title="platform.error || banner.text">
@@ -198,9 +203,10 @@ async function retry() {
       </div>
 
       <main class="page-content">
+        <div v-if="!platform.checked" role="status">正在连接机器人…</div>
         <RouterView v-slot="{ Component, route }">
-          <transition name="route-fade" mode="out-in">
-            <component :is="Component" :key="route.path" />
+          <transition name="route-fade" mode="out-in" appear @after-enter="navigation.restore">
+            <component :is="Component" v-if="platform.checked" :key="generation + route.path" />
           </transition>
         </RouterView>
       </main>

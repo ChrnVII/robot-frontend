@@ -1,7 +1,7 @@
 <script setup>
 // 运行数据：全局采集会话记录（mission_runs）的服务端筛选 / 分页 + 中断后重跑。
 // 与「任务管理」同一数据源：任务管理看单个任务的会话，这里看所有任务的会话。
-import { computed, onMounted, ref, watch } from 'vue'
+import { onScopeDispose, computed, onMounted, ref, watch } from 'vue'
 import { Refresh, RefreshRight, Search, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
@@ -24,7 +24,10 @@ const { refresh: refreshWithFeedback } = useRefreshFeedback()
 
 const {
   rows, total, page, pageSize, loading, error, load, search, reload, setPage, setPageSize
-} = useServerTable(fetchRunsPage, { pageSize: 10 })
+} = useServerTable(fetchRunsPage, {
+  pageSize: 10, stateKey: 'table:Runs', fields: { keyword, statusFilter },
+  filters: () => ({ keyword: keyword.value, state: statusFilter.value })
+})
 
 // 列只保留后端真实返回的字段：
 // 原来的「结束时间 / 执行描述 / 当前位置 / 站点总数」在 ui_runs 里根本不存在，
@@ -46,6 +49,8 @@ const headerDescription = computed(() => {
 })
 
 let filterTimer = null
+let pageGone = false
+onScopeDispose(() => { pageGone = true; clearTimeout(filterTimer) })
 watch([keyword, statusFilter], () => {
   if (filterTimer) window.clearTimeout(filterTimer)
   filterTimer = window.setTimeout(() => {
@@ -55,6 +60,7 @@ watch([keyword, statusFilter], () => {
 
 onMounted(async () => {
   await load()
+  if (pageGone) return
   await refreshInterruptedTotal()
 })
 

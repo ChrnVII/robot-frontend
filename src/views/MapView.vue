@@ -1,7 +1,8 @@
 <script setup>
 // 地图站点：可编辑站点表格，整张地图一次性保存（带版本号，避免双人互相覆盖）。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { onBeforeRouteLeave } from 'vue-router'
+import { usePageState } from '@/composables/usePageState'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { Delete, Plus, Refresh, Select } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
@@ -12,6 +13,9 @@ import { useAsyncData } from '@/composables/useAsyncData'
 import { useAsyncTask } from '@/composables/useAsyncTask'
 import { useRefreshFeedback } from '@/composables/useRefreshFeedback'
 
+const memory = usePageState()
+const conflict = ref(false)
+let disposed = false
 const stations = ref([])
 const mapVersion = ref(1)
 // 保存服务端快照的序列化结果：dirty 由「当前值 vs 快照」实时比对得出，
@@ -28,7 +32,16 @@ const dirty = computed(() => serialize(stations.value) !== snapshot.value)
 
 const { loading, error, load } = useAsyncData(async () => {
   const { mapVersion: version, stations: rows } = await fetchMap()
-  // 版本号以服务端为准：保存要带它才能过乐观锁校验。
+  if (disposed) return
+  const draft = memory.read('mapDraft')
+  if (draft.stations) {
+    mapVersion.value = draft.version
+    snapshot.value = draft.base
+    stations.value = draft.stations
+    conflict.value = version !== draft.version
+    return rows
+  }
+  conflict.value = false
   if (version) mapVersion.value = version
   const next = rows.map((row, index) => ({ ...createStation(index + 1), ...row }))
   stations.value = next
@@ -65,23 +78,20 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  if (dirty.value) memory.save('mapDraft', { stations: stations.value, base: snapshot.value, version: mapVersion.value }, false)
   window.removeEventListener('beforeunload', handleBeforeUnload)
 })
 
-// 页内跳转拦截：改造前改完整张地图切个页面就全丢了，且没有任何提示。
-onBeforeRouteLeave(async () => {
+async function protectDraft() {
+  if (pendingKey.value === 'save') return false
   if (!dirty.value) return true
-  try {
-    await ElMessageBox.confirm(
-      '地图站点有未保存的修改，离开后这些修改会丢失。',
-      '有未保存的修改',
-      { type: 'warning', confirmButtonText: '放弃修改并离开', cancelButtonText: '留在本页' }
-    )
-    return true
-  } catch {
-    return false
-  }
-})
+  return ElMessageBox.confirm('地图站点修改尚未提交，离开后草稿仅保留至本次页面刷新前。', '保留地图草稿', {
+    type: 'warning', confirmButtonText: '保留草稿并离开', cancelButtonText: '继续编辑'
+  }).then(() => true, () => false)
+}
+onBeforeRouteLeave(protectDraft)
+onBeforeRouteUpdate(to => to.query.tab === 'map' || protectDraft())
 
 function addStation() {
   const nextIndex = stations.value.length + 1
@@ -112,6 +122,8 @@ async function save() {
     ElMessage.warning(`站点编号重复：${[...new Set(duplicated)].join('、')}`)
     return
   }
+  if (conflict.value) return
+  const submitted = serialize(stations.value)
   const result = await run('save', async () => {
     try {
       const response = await saveStations(stations.value, mapVersion.value)
@@ -119,26 +131,26 @@ async function save() {
       if (payload.mapVersion) mapVersion.value = payload.mapVersion
       return payload
     } catch (reason) {
-      // 版本冲突（别人先保存过）：把服务端版本同步过来，保留本地编辑，让用户再点一次。
-      // 不做自动重存——用户的修改可能有意图，静默覆盖别人的改动更危险。
-      const conflict = reason?.code === 'VALIDATION_ERROR' || Number(reason?.status) === 400
-      if (conflict) {
+      if (reason?.code === 'VALIDATION_ERROR' || [400, 409].includes(Number(reason?.status))) {
         const { mapVersion: latest } = await fetchMap()
-        if (latest && latest !== mapVersion.value) {
-          mapVersion.value = latest
-          throw new Error(`地图已被他人更新到 v${latest}，本地修改仍在，请再点一次「保存地图」`)
-        }
+        if (latest && latest !== mapVersion.value) conflict.value = true
       }
       throw reason
     }
   }, { success: '地图站点保存成功' })
   if (result !== undefined) {
     // 保存成功后把当前值作为新快照，dirty 立即归零
-    snapshot.value = serialize(stations.value)
+    snapshot.value = submitted
+    memory.save('mapDraft', {}, false)
   }
 }
 
 async function reload() {
+  const discard = await ElMessageBox.confirm('将放弃本页所有未保存的地图站点修改，并重新读取服务器版本。', '放弃地图修改', {
+    type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '继续编辑'
+  }).catch(() => null)
+  if (!discard || disposed) return
+  memory.save('mapDraft', {}, false)
   await refreshWithFeedback(async () => {
     await load()
     return !error.value
@@ -160,7 +172,7 @@ async function reload() {
           type="primary"
           :icon="Select"
           :loading="pendingKey === 'save'"
-          :disabled="!dirty"
+          :disabled="!dirty || conflict || loading"
           @click="save"
         >
           保存地图
@@ -168,6 +180,7 @@ async function reload() {
       </template>
     </PageHeader>
 
+    <el-alert v-if="conflict" title="服务器地图已更新，本地草稿保留。请先复制修改内容，再放弃草稿并核对新版本。" type="warning" :closable="false" />
     <AsyncSection :loading="loading" :error="error" loading-text="正在加载地图站点…" @retry="load">
       <section class="view-panel">
         <div class="view-toolbar">

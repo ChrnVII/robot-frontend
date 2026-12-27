@@ -20,12 +20,6 @@ const routes = [
     component: () => import('../views/CaptureView.vue')
   },
   {
-    path: '/params', // 运行环境（只读：模式 / 模型 / 设备清单）
-    name: 'parameters',
-    meta: { title: '运行环境' },
-    component: () => import('../views/ParametersView.vue')
-  },
-  {
     path: '/tasks', // 任务枢纽：任务管理 / 默认任务 / 运行数据
     name: 'tasks',
     meta: { title: '任务' },
@@ -120,7 +114,7 @@ const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes,
   scrollBehavior(to, from, savedPosition) {
-    // 切换路由滚动到顶部
+    // 页面内部的滚动由应用外壳按路由和子标签恢复。
     if (savedPosition) return savedPosition
     return { top: 0 }
   }

@@ -1,4 +1,7 @@
 <script setup>
+import { useFields, usePageState } from '@/composables/usePageState'
+import { useActiveInspection } from '@/composables/useActiveInspection'
+import { nextTick, toRefs } from 'vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Camera, Document, FolderOpened, Microphone, VideoPlay, VideoPause } from '@element-plus/icons-vue'
@@ -18,9 +21,6 @@ import { openLocalFolder } from '@/utils/localFolder'
 // 与后端冻结参数一致（44.1kHz / 单声道 / 10 秒）：前端只负责触发，不下发参数覆盖。
 const AUDIO_DURATION = 10
 
-const TASK_KEY = 'inspection-robot.active-inspection'
-const SELECTION_KEY = 'inspection-robot.selected-cameras'
-const CAPABILITY_KEY = 'inspection-robot.model-capability'
 const cameras = ref(Array.from({ length: 8 }, (_, index) => ({ id: 'cam' + String(index + 1).padStart(2, '0'), label: '摄像头 ' + (index + 1) })))
 const selected = ref(['cam01'])
 const form = reactive({ taskName: '实时检测', durationSeconds: 0 })
@@ -33,6 +33,10 @@ const syncBusy = ref(false)
 const task = ref({ state: 'idle', cameraIds: [] })
 const busy = ref('')
 const restoring = ref(true)
+const current = useActiveInspection()
+const memory = usePageState()
+const restored = useFields('detect:form', { ...toRefs(form), selected, capability })
+useFields('detect:sync', { syncAfterFinish }, false)
 const statusError = ref('')
 const audioBusy = ref(false)
 const audioVisible = ref(false)
@@ -64,13 +68,16 @@ const activeModel = computed(() => (capability.value ? { value: capability.value
 // 死鸡下视角模型带 profile（笼号居中门控 + 成组保存）；鸡头/热应激没有 profile。
 const modelProfile = computed(() => profileOf(capability.value || defaultCapability.value || '') || null)
 const groupHint = computed(() => {
-  const profile = modelProfile.value
+  const profile = active.value && task.value.capability ? profileOf(task.value.capability) : modelProfile.value
   if (!profile) return ''
   if (profile.cageGate) {
-    const detect = (profile.detectCameras || []).join('/') || 'cam01/03/05/07'
-    const range = (profile.cageGate.centerRange || [0.38, 0.62]).map((v) => `${Math.round(v * 100)}%`).join('～')
-    return `下视角死鸡检测：仅 ${detect} 推理（主码流 1280×720），cam05 笼号中心 ${range} 且目标框中心同范围时才检测；`
-      + '命中按组保存（触发相机带框 + 同组上视角 + cam05 编号图），同层同笼 7.36 秒内合并为一条事件；只存结果图不录像。'
+    const inputs = active.value ? task.value.cameraIds || [] : selected.value
+    const detect = (profile.detectCameras || []).filter(id => inputs.includes(id)).join('/') || '未选择'
+    const band = range => range.map(v => Math.round(v * 100) + '%').join('～')
+    const observe = band(profile.cageGate.centerRange || [0.25, 0.75])
+    const select = band(profile.selectionCenterRange || [0.38, 0.62])
+    const target = band(profile.targetCenterRange || [0.38, 0.62])
+    return `${profile.cageGate.camera} 读号 ${observe}，选帧 ${select}，目标框 ${target}。检测通道 ${detect}。`
   }
   if (profile.saveStrategy === 'group') {
     return '成组检测：检测到目标时按组保存（触发相机 + 同组相机 + cam05 编号图），只存结果图不录像。'
@@ -165,10 +172,7 @@ let pollTimer = null
 let statusWatchdog = null
 
 function remember() {
-  try {
-    localStorage.setItem(TASK_KEY, JSON.stringify({ taskRunId: task.value.taskRunId }))
-    localStorage.setItem(SELECTION_KEY, JSON.stringify(selected.value))
-  } catch { /* 存储不可用不影响任务 */ }
+  if (task.value.taskRunId) memory.save('detect:last', { id: task.value.taskRunId })
 }
 // 每路检测/解码帧率：用相邻两次状态推送的累计计数差分得出（WS 约 0.5s 一推、
 // 轮询兜底 2s，dt 按实际间隔计），再做轻平滑。纯展示指标，数据源就是 camera_stats。
@@ -223,14 +227,14 @@ async function poll() {
   const id = task.value.taskRunId
   try {
     const value = unwrap(await getInspectionStatus(id), {})
-    if (disposed || id !== task.value.taskRunId) return
+    if (disposed || id !== task.value.taskRunId || value.taskRunId !== id) return
     applyStatus(value)
     statusError.value = ''
   } catch (error) {
-    if (disposed) return
-    if (error?.response?.status === 404) {
+    if (disposed || id !== task.value.taskRunId) return
+    if (error?.response?.status === 404 || error?.status === 404) {
       task.value = { state: 'idle', cameraIds: [] }
-      localStorage.removeItem(TASK_KEY)
+      memory.save('detect:last', {})
       statusError.value = ''
     } else statusError.value = apiErrorMessage(error, '任务状态读取失败，正在重试')
   } finally { polling = false }
@@ -341,6 +345,10 @@ async function syncNow() {
 async function start() {
   if (active.value || busy.value || restoring.value) return
   if (!selected.value.length || selected.value.length > 8) return ElMessage.warning('请选择 1 至 8 路摄像头')
+  if (current.busy.value || current.error.value) return ElMessage.warning('请先确认当前采集或检测任务状态')
+  if (capability.value && !modelOptions.value.some(m => m.value === capability.value)) return ElMessage.warning('原模型不可用，请重新选择')
+  const reference = modelProfile.value?.cageGate?.camera
+  if (reference && !selected.value.includes(reference)) return ElMessage.warning(`请勾选编号相机 ${reference}`)
   if (!form.taskName.trim()) return ElMessage.warning('请输入任务名')
   busy.value = 'start'
   try {
@@ -354,6 +362,9 @@ async function start() {
     if (!value.taskRunId) throw new Error('后端未返回任务编号')
     task.value = { state: 'starting', cameraIds: [...selected.value], ...value }
     remember()
+    current.refresh()
+    if (disposed) return
+    syncAfterFinish.value = false
     statusError.value = ''
     openStatusChannel()
     ElMessage.success('检测任务已启动')
@@ -364,6 +375,8 @@ async function stop() {
   busy.value = 'stop'
   try {
     applyStatus(unwrap(await stopInspection(task.value.taskRunId), {}))
+    current.refresh()
+    if (disposed) return
     const folder = currentTaskFolder()
     if (folder) {
       try {
@@ -382,7 +395,7 @@ const report = reactive({
   visible: false, folder: '', generating: false, error: '', url: '',
   summary: null, events: [], savingEvent: ''
 })
-const taskPicker = reactive({ visible: false, loading: false, items: [], picked: '', error: '' })
+const taskPicker = reactive({ visible: false, loading: false, items: [], picked: memory.read('review:last').folder || '', error: '' })
 
 function currentTaskFolder() {
   const dir = String(task.value.outputDir || '')
@@ -404,17 +417,42 @@ async function openReportPicker() {
   }
 }
 
+const reviewList = ref(null)
+function restoreReviewPosition() {
+  const saved = memory.read('review:position:' + report.folder)
+  const list = reviewList.value
+  if (!list || !saved.eventId) return
+  const index = report.events.findIndex(item => item.eventId === saved.eventId)
+  if (index >= 0) list.children[index]?.scrollIntoView({ block: 'nearest' })
+}
+const reviewReasons = {
+  partial_plate: '笼牌截断', digit_conflict: '数字冲突', no_reference: '编号画面不可用',
+  ocr_uncertain: '读号证据不足', sequence_conflict: '相邻笼号冲突', track_ambiguous: '多牌重叠',
+  manual_clear: '人工清空', missing_evidence: '证据不完整', review: '人工复核模式',
+  position_conflict: '与标定笼号不符', target_ambiguous: '疑似跨栏', view_unmapped: '该层未标定', missing_support: '中心帧不支持读号'
+}
 async function generateReportFor(folder) {
-  if (!folder) return
+  if (!folder || report.generating || report.savingEvent) return
   report.generating = true
   report.error = ''
   report.folder = folder
   try {
     const value = unwrap(await generateInspectionReport(folder), {})
+    if (disposed || report.folder !== folder) return
     report.summary = value.summary || null
-    report.events = value.events || []
+    report.events = (value.events || []).map(event => {
+      const saved = memory.read('review:' + JSON.stringify([folder, event.eventId]))
+      const revision = event.revision ?? 0
+      const match = saved.revision === revision
+      return { ...event, revision, original: event.cageNumber, cageNumber: match ? saved.number : event.cageNumber,
+        conflict: saved.revision !== undefined && !match ? saved.number : null }
+    })
+    memory.save('review:last', { folder }, false)
     report.url = inspectionReportUrl(folder)
+    taskPicker.visible = false
     report.visible = true
+    await nextTick()
+    restoreReviewPosition()
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, '生成巡检报告失败'))
   } finally {
@@ -422,13 +460,39 @@ async function generateReportFor(folder) {
   }
 }
 
+function keepCageDraft(event, number) {
+  event.cageNumber = number
+  memory.save('review:position:' + report.folder, { eventId: event.eventId }, false)
+  memory.save('review:' + JSON.stringify([report.folder, event.eventId]), { revision: event.revision, number }, false)
+}
+
 async function saveEventCage(event) {
-  if (!report.folder || !event?.eventId) return
+  if (!report.folder || !event?.eventId || report.generating || report.savingEvent) return
+  const folder = report.folder
   report.savingEvent = event.eventId
   try {
-    await updateEventCage(report.folder, event.eventId, event.cageNumber || '')
+    const number = String(event.cageNumber ?? '').trim()
+    if (number && !/^[0-9]{1,3}$/.test(number)) return ElMessage.warning('笼号须为一至三位数字')
+    const answer = await ElMessageBox.prompt(
+      `${folder} · ${event.eventId} · ${event.layerLabel || event.layer}，笼号从 ${event.original ?? '待核实'} 改为 ${number || '待核实'}，保存后会更新事件和报告，笼位关联需重新核实。`,
+      '确认校正笼号', { inputPlaceholder: '校正原因', inputPattern: /^(?=.{1,256}$).*\S.*$/,
+        inputErrorMessage: '请填写 1 至 256 字的校正原因', confirmButtonText: '保存并更新报告', cancelButtonText: '取消' }
+    ).catch(() => null)
+    if (!answer || disposed) return
+    const saved = unwrap(await updateEventCage(folder, event.eventId, number, event.revision, answer.value.trim()), {})
+    if (disposed || folder !== report.folder) return
+    Object.assign(event, saved.event, { original: saved.event.cageNumber, conflict: null })
+    memory.save('review:' + JSON.stringify([report.folder, event.eventId]), {}, false)
+    if (saved.summary) report.summary = saved.summary
+    if (saved.reportPending) {
+      report.url = ''
+      report.error = '校正已保存，报告待更新。请重新生成报告。'
+      return
+    }
+    report.error = ''
     report.url = inspectionReportUrl(report.folder)
-    ElMessage.success('笼号已保存，报告已重新生成')
+    if (event.locationStatus === 'pending') ElMessage.warning('笼号已保存，笼位同步待重试')
+    else ElMessage.success('笼号已保存，报告已重新生成')
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, '保存笼号失败'))
   } finally {
@@ -652,43 +716,47 @@ watch(active, (value, previous) => {
     }, 3000)
   }
 })
-// 记住用户选择的模型：切回检测界面时不再重置为默认鸡头。
-watch(capability, (value) => {
-  try { localStorage.setItem(CAPABILITY_KEY, value || '') } catch { /* 存储不可用忽略 */ }
+watch(() => current.task.value, running => {
+  if (disposed || restoring.value || busy.value || !current.busy.value || running?.pipeline !== 'frames') return
+  if (running.taskRunId !== task.value.taskRunId) {
+    stopStatusChannel()
+    task.value = { ...running }
+    remember()
+    openStatusChannel()
+    poll()
+  }
 })
 
 onMounted(async () => {
   window.addEventListener('keydown', onShutterKey)
-  try {
-    const saved = JSON.parse(localStorage.getItem(SELECTION_KEY) || 'null')
-    if (Array.isArray(saved) && saved.length) selected.value = saved
-    const previous = JSON.parse(localStorage.getItem(TASK_KEY) || 'null')
-    if (previous?.taskRunId) {
-      task.value.taskRunId = previous.taskRunId
-      await poll()
-    }
-  } catch { /* 无效缓存忽略 */ }
-  try {
-    const value = unwrap(await listCameras(), {})
-    const rows = (value.cameras || []).filter(item => item.kind === 'inspection' && item.enabled !== false)
+  const [directory] = await Promise.allSettled([listCameras(), loadCatalog(), current.refresh()])
+  if (disposed) return
+  if (directory.status === 'fulfilled') {
+    const rows = (unwrap(directory.value, {}).cameras || []).filter(item => item.kind === 'inspection' && item.enabled !== false)
     if (rows.length) {
       cameras.value = rows
-      selected.value = selected.value.filter(id => rows.some(item => item.id === id))
+      const available = selected.value.filter(id => rows.some(item => item.id === id))
+      if (available.length !== selected.value.length) ElMessage.warning('部分相机已停用，请核对已选通道')
+      selected.value = available
     }
-  } catch { /* 默认八路目录 */ }
-  // 模型目录异步到货后再定默认值：defaultCapability 是 computed，会跟着 options 更新。
-  await loadCatalog()
+  }
+  if (!restored.has('capability') && !capability.value) {
+    capability.value = defaultCapability.value
+  } else if (capability.value && modelOptions.value.length && !modelOptions.value.some(m => m.value === capability.value)) {
+    ElMessage.warning('原检测模型已不可用，请重新选择')
+  }
+  const running = current.task.value
+  const id = current.busy.value && running?.pipeline === 'frames' ? running.taskRunId : memory.read('detect:last').id
+  if (id) {
+    task.value.taskRunId = id
+    await poll()
+  }
   if (disposed) return
-  // 默认模型只在系统首次打开（无缓存）时落到 default_capability（鸡头）；
-  // 之后记住用户上次选择，切回本界面不再重置为鸡头。
-  const savedCapability = localStorage.getItem(CAPABILITY_KEY)
-  capability.value = (savedCapability && modelOptions.value.some(item => item.value === savedCapability))
-    ? savedCapability
-    : defaultCapability.value
   restoring.value = false
   // 先取一次完整状态，再订阅推送：刷新页面后能立刻看到当前进度。
   if (task.value.taskRunId) {
-    openStatusChannel()
+    if (active.value) openStatusChannel()
+    else if (statusError.value) startPolling()
     loadResults()
   }
 })
@@ -710,7 +778,8 @@ onBeforeUnmount(() => {
       <el-card shadow="never">
         <template #header><h2>摄像头与音频</h2></template>
         <CameraPicker
-          v-model="selected"
+          :model-value="active ? task.cameraIds : selected"
+          @update:model-value="selected = $event"
           :options="cameraOptions"
           :disabled="active || restoring"
           quick
@@ -753,7 +822,7 @@ onBeforeUnmount(() => {
         </p>
         <p class="config-note">自动保存至 ./data/cams/日期时间-任务名/</p>
         <div class="controls">
-          <el-button type="primary" :icon="VideoPlay" :loading="busy === 'start'" :disabled="active || restoring || Boolean(statusError)" @click="start">启动检测</el-button>
+          <el-button type="primary" :icon="VideoPlay" :loading="busy === 'start'" :disabled="active || restoring || Boolean(statusError) || current.busy.value || !!current.error.value" @click="start">启动检测</el-button>
           <el-button :icon="VideoPause" :loading="busy === 'stop'" :disabled="!active || task.state === 'stopping'" @click="stop">停止检测</el-button>
           <el-button :loading="syncBusy" title="立即将共享根目录全量同步到平台" @click="syncNow">立即同步到云端</el-button>
           <el-tag :type="task.state === 'failed' ? 'danger' : active ? 'success' : 'info'">{{ stateLabel }}</el-tag>
@@ -761,7 +830,7 @@ onBeforeUnmount(() => {
         <p v-if="task.taskRunId" class="config-note">{{ task.taskName || form.taskName }} · 已检测 {{ task.processed || 0 }} 帧 · 阳性 {{ task.positive || 0 }} 帧</p>
       </el-card>
     </div>
-    <el-alert v-if="statusError" :title="statusError" type="warning" :closable="false" />
+    <el-alert v-if="statusError || current.error.value" :title="statusError || current.error.value" type="warning" :closable="false" />
     <el-alert v-if="task.error" :title="task.error" type="error" :closable="false" />
     <el-alert v-if="streamHint" :title="streamHint" type="info" :closable="false" />
     <el-alert v-if="groupHint" :title="groupHint" type="info" :closable="false" />
@@ -861,22 +930,33 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="report.visible" title="巡检报告" width="min(1100px, 96vw)" top="4vh">
+    <el-dialog v-model="report.visible" title="巡检报告" @opened="restoreReviewPosition" width="min(1100px, 96vw)" top="4vh">
       <el-alert v-if="report.error" :title="report.error" type="error" :closable="false" />
       <p v-if="report.summary" class="config-note">
-        事件 {{ report.summary.events || 0 }} 条 · 识别笼号 {{ report.summary.eventsWithCage || 0 }} 条 · 缺失 {{ report.summary.missing || 0 }} 次
+        <strong v-if="report.summary.strategy === 'shadow'">旁路记录，未生成正式事件。</strong>
+        <strong v-else-if="report.summary.processed === 0">未检测或无处理记录。</strong>
+        <strong v-else-if="report.summary.events === 0 && !report.summary.eventSaveErrors">已检测，无已保存事件。</strong>
+        <span v-if="report.summary.uncoveredCameras?.length">未覆盖 {{ report.summary.uncoveredCameras.join('、') }}。</span>
+        <span v-if="report.summary.pendingLocations" role="alert">笼位同步待重试 {{ report.summary.pendingLocations }} 条，请重新生成报告。</span>
+        <span v-if="report.summary.imagesSkipped" role="alert">跳过保存 {{ report.summary.imagesSkipped }} 张。</span>
+        <span v-if="report.summary.eventSaveErrors" role="alert">保存失败 {{ report.summary.eventSaveErrors }} 次。</span>
+        事件 {{ report.summary.events || 0 }} 条 · 编号待核实 {{ report.summary.pending || 0 }} 条 · 位置待核实 {{ report.summary.unresolved || 0 }} 条 · 缺失 {{ report.summary.missing || 0 }} 次
       </p>
-      <div v-if="report.events.length" class="report-cages">
+      <div ref="reviewList" v-if="report.events.length" class="report-cages">
         <div v-for="event in report.events" :key="event.eventId" class="report-cage-row">
           <span class="mono">{{ (event.time || '').replace('T', ' ').slice(0, 19) }}</span>
           <span>{{ (event.triggerCameras || []).join('、') }}</span>
-          <el-input v-model="event.cageNumber" size="small" placeholder="笼号（可手改）" style="width: 180px" />
-          <el-button link type="primary" :loading="report.savingEvent === event.eventId" @click="saveEventCage(event)">保存并重生成</el-button>
+          <span>{{ event.layerLabel || event.layer }}</span>
+          <span v-if="event.reviewReason">{{ reviewReasons[event.reviewReason] || '待核实' }}</span>
+          <span v-if="event.suggestedCageNumber != null && event.cageNumber == null">候选 {{ event.suggestedCageNumber }}</span>
+          <span v-if="event.conflict != null" role="alert">版本已变化，原草稿 {{ event.conflict || '待核实' }}</span>
+          <el-input :aria-label="'事件 ' + event.eventId + ' 笼号'" :model-value="event.cageNumber"  :disabled="!!report.savingEvent" @update:model-value="keepCageDraft(event, $event)" size="small" placeholder="笼号（可手改）" style="width: 180px" />
+          <el-button link type="primary" :loading="report.savingEvent === event.eventId" :disabled="!!report.savingEvent" @click="saveEventCage(event)">保存并重生成</el-button>
         </div>
       </div>
       <iframe v-if="report.url" :src="report.url" class="report-frame" title="巡检报告"></iframe>
       <template #footer>
-        <el-button @click="report.url = inspectionReportUrl(report.folder)">刷新</el-button>
+        <el-button :disabled="!!report.savingEvent" :loading="report.generating" @click="generateReportFor(report.folder)">重新生成报告</el-button>
         <el-button @click="report.visible = false">关闭</el-button>
       </template>
     </el-dialog>
@@ -935,6 +1015,6 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 @media (max-width: 800px) { .setup-grid, .result-grid { grid-template-columns: 1fr; } }
 
 .report-frame { width: 100%; height: 62vh; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; margin-top: 8px; }
-.report-cages { margin: 8px 0; display: flex; flex-direction: column; gap: 6px; }
+.report-cages { max-height: 32vh; overflow: auto; margin: 8px 0; display: flex; flex-direction: column; gap: 6px; }
 .report-cage-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
 </style>

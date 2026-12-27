@@ -1,4 +1,5 @@
 <script setup>
+import { useFields, usePageState } from '@/composables/usePageState'
 // 手动采集：不依赖巡检任务，推着机器人随手录多路视频 / 声音。
 //
 // 两条链路合起来构成一次采集：
@@ -8,7 +9,7 @@
 //
 // 起停顺序：先起视频拿到目录 → 再起音频（声音+视频）；停止时先停音频（WAV 要收尾写头）
 // → 再停视频。音频起不来就立刻停掉视频并报错，不允许静默降级成"只录了画面"。
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Refresh, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
@@ -57,6 +58,13 @@ const statusError = ref('')
 const preview = reactive({ visible: false, title: '', kind: 'video', loader: null })
 
 const active = useActiveInspection()
+const restoring = ref(true)
+let disposed = false
+const memory = usePageState()
+const restored = useFields('capture:form', {
+  media, selected, taskName, modelCapability, durationMode, presetMinutes, customMinutes, customSeconds
+})
+useFields('capture:sync', { syncAfterFinish }, false)
 
 let pollTimer = null
 let tickTimer = null
@@ -94,7 +102,7 @@ const cameraOptions = computed(() => {
 
 // 可用模型清单来自后端配置（models 段），与检测页共用同一份目录逻辑。
 // 采集页默认不选模型（纯录制）；成组检测模型（死鸡下视角，saveStrategy=group）只支持检测，这里过滤掉。
-const { options: allModelOptions } = useModelCatalog()
+const { options: allModelOptions, load: loadRuntimeConfig } = useModelCatalog()
 const modelOptions = computed(() => (allModelOptions.value || []).filter((item) => item.profile?.saveStrategy !== 'group'))
 
 // 选了模型才推理；不选就是纯录制（与旧「模型检测」开关等价）。
@@ -264,13 +272,18 @@ function stopTicking() {
   tickTimer = null
 }
 
+let requestVersion = 0
 async function refreshStatus(showError = false) {
+  const version = ++requestVersion
   const id = task.value?.taskRunId
   if (id) {
     try {
-      task.value = unwrap(await getInspectionStatus(id), {}) || task.value
+      const record = unwrap(await getInspectionStatus(id), {})
+      if (disposed || requestVersion !== version || task.value?.taskRunId !== id || record.taskRunId !== id) return
+      task.value = record
       statusError.value = ''
     } catch (reason) {
+      if (disposed || requestVersion !== version) return
       statusError.value = getErrorMessage(reason, '读取任务状态失败')
       if (showError) ElMessage.error(statusError.value)
     }
@@ -279,7 +292,7 @@ async function refreshStatus(showError = false) {
   if (audio.value && audioRunning.value) {
     try {
       const value = unwrap(await getActiveAudioRecording(), null)
-      if (value) audio.value = { ...audio.value, ...value }
+      if (!disposed && requestVersion === version && value) audio.value = { ...audio.value, ...value }
     } catch {
       // 轮询失败不打断采集，下一次再取
     }
@@ -291,6 +304,7 @@ function startPolling() {
   pollTimer = window.setInterval(async () => {
     if (document.hidden) return
     await refreshStatus()
+    if (disposed) return
     if (!running.value) {
       // 任务已经结束：停掉每秒刷新，并把已用时长钉在当前时刻（有 finishedAt 就以后端为准）。
       if (frozenAt.value === null) frozenAt.value = Date.now()
@@ -302,6 +316,7 @@ function startPolling() {
 }
 
 function stopPolling() {
+  requestVersion++
   if (pollTimer) window.clearInterval(pollTimer)
   pollTimer = null
 }
@@ -320,6 +335,11 @@ async function syncNow() {
 }
 
 async function start() {
+  if (restoring.value || busy.value || running.value) return
+  if (active.error.value) return ElMessage.warning('任务状态待确认，请稍后重试')
+  if (modelCapability.value && wantVideo.value && !modelOptions.value.some(m => m.value === modelCapability.value)) {
+    return ElMessage.warning('所选模型不可用，请重新选择')
+  }
   if (wantVideo.value && !selected.value.length) {
     ElMessage.warning('请至少选择一个摄像头')
     return
@@ -352,6 +372,7 @@ async function start() {
       }), {})
       if (!value?.taskRunId) throw new Error('后端未返回任务编号')
       startedTask = value
+      memory.save('capture:last', { id: value.taskRunId })
       task.value = { state: 'starting', cameraIds: [...selected.value], ...value }
     } else {
       task.value = null
@@ -368,9 +389,11 @@ async function start() {
       audio.value = null
     }
 
+    active.refresh()
+    if (disposed) return
+    syncAfterFinish.value = false
     startTicking()
     startPolling()
-    active.refresh()
     ElMessage.success(durationSeconds.value ? '采集已开始，到点自动结束' : '采集已开始，手动结束')
   } catch (error) {
     // 音频起不来就别留一个"只录了画面"的采集：把视频也停掉，让用户看到真实原因。
@@ -413,7 +436,7 @@ async function stop() {
         }
       }
     }
-    if (task.value?.taskRunId) {
+    if (task.value?.taskRunId && ['starting', 'running'].includes(taskState.value)) {
       task.value = unwrap(await stopInspection(task.value.taskRunId), {}) || task.value
     }
     ElMessage.info('已请求结束，正在收尾')
@@ -456,16 +479,40 @@ function openPreview(file) {
   preview.visible = true
 }
 
+watch(() => active.task.value, record => {
+  if (restoring.value || disposed || busy.value || !active.busy.value || record?.pipeline === 'frames') return
+  if (record.taskRunId === task.value?.taskRunId) return
+  task.value = { ...record }
+  memory.save('capture:last', { id: record.taskRunId })
+  frozenAt.value = null
+  startTicking()
+  startPolling()
+})
+
 onMounted(async () => {
-  await Promise.all([loadCameras(), loadRuntimeConfig()])
-  // 默认全选可用通道
-  selected.value = cameraOptions.value.filter((item) => !item.disabled).map((item) => item.value)
-  active.start()
-  // 进入页面先接上正在跑的任务（可能是检测页启动的，也可能是刷新前启动的）
-  await active.refresh()
-  if (active.busy.value) {
-    task.value = { ...active.task.value }
+  await Promise.allSettled([loadCameras(), loadRuntimeConfig(), active.refresh()])
+  if (disposed) return
+  const valid = cameraOptions.value.filter(item => !item.disabled).map(item => item.value)
+  if (!restored.has('selected') && !selected.value.length) selected.value = valid
+  else if (cameraRows.value.length) {
+    const kept = selected.value.filter(id => valid.includes(id))
+    if (kept.length !== selected.value.length) ElMessage.warning('部分相机已不可用，请核对已选通道')
+    selected.value = kept
   }
+  if (active.busy.value && active.task.value.pipeline !== 'frames') {
+    task.value = { ...active.task.value }
+  } else if (!active.busy.value) {
+    const last = memory.read('capture:last').id
+    if (last) {
+      try {
+        const record = unwrap(await getInspectionStatus(last), {})
+        if (!disposed && record.taskRunId === last && record.pipeline !== 'frames') task.value = record
+      } catch (e) {
+        if (e.status === 404) memory.save('capture:last', {})
+      }
+    }
+  }
+  if (disposed) return
   // 刷新页面后可能还有一段录音在跑，接管它的状态，否则"结束采集"会停不掉音频
   try {
     const recording = unwrap(await getActiveAudioRecording(), null)
@@ -473,6 +520,8 @@ onMounted(async () => {
   } catch {
     // 读不到就当没有录音
   }
+  if (disposed) return
+  restoring.value = false
   if (running.value) {
     startTicking()
     startPolling()
@@ -480,6 +529,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   stopPolling()
   stopTicking()
 })
@@ -591,7 +641,7 @@ onBeforeUnmount(() => {
                 size="large"
                 :icon="VideoPlay"
                 :loading="busy === 'start'"
-                :disabled="running || blockedByOther"
+                :disabled="restoring || running || blockedByOther"
                 @click="start"
               >开始采集</el-button>
               <el-button

@@ -188,12 +188,14 @@ export default {
   },
   beforeUnmount: function () {
     this.isDisposed = true
+    if (this.pendingTimer) clearTimeout(this.pendingTimer)
     if (this.pollTimer) clearInterval(this.pollTimer)
     if (this.safetyTimer) clearTimeout(this.safetyTimer)
     document.removeEventListener('visibilitychange', this.onSafetyVisibility)
   },
   methods: {
     activateSession: function (data) {
+      if (this.isDisposed) return
       this.authenticated = true
       this.csrfToken = data.csrfToken
       this.userName = data.user || this.loginForm.username

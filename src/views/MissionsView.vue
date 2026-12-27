@@ -1,8 +1,9 @@
 <script setup>
+import { usePageState } from '@/composables/usePageState'
 // 任务管理（采集会话版）：巡检任务的增删改查。
 // 数据走 /api/v1/missions（missions 表），与旧 api/tasks.js（ui_tasks 影子表）分开。
 // 表单只配"采什么"：视频通道、长录音、分段录音、结束方式；执行器在 P1 接入。
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { onScopeDispose, computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { Delete, Plus, Refresh, RefreshRight, Search, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
@@ -51,7 +52,10 @@ const { refresh: refreshWithFeedback } = useRefreshFeedback()
 
 const {
   rows, total, page, pageSize, loading, error, load, search, reload, setPage, setPageSize
-} = useServerTable(fetchMissionsPage, { pageSize: 10 })
+} = useServerTable(fetchMissionsPage, {
+  pageSize: 10, stateKey: 'table:Missions', fields: { keyword, stateFilter },
+  filters: () => ({ keyword: keyword.value, state: stateFilter.value })
+})
 
 const columns = [
   { prop: 'name', label: '任务名称', minWidth: 200, fixed: 'left' },
@@ -108,6 +112,9 @@ function captureRowType(row) {
 }
 
 let filterTimer = null
+const memory = usePageState()
+let pageGone = false
+onScopeDispose(() => { pageGone = true; clearTimeout(filterTimer) })
 watch([keyword, stateFilter], () => {
   if (filterTimer) window.clearTimeout(filterTimer)
   filterTimer = window.setTimeout(() => {
@@ -117,6 +124,9 @@ watch([keyword, stateFilter], () => {
 
 onMounted(async () => {
   await load()
+  if (pageGone) return
+  const saved = memory.read('missionDetail')
+  if (saved.id && !detailVisible.value && rows.value.some(row => row.missionId === saved.id)) openDetail({ missionId: saved.id })
   await refreshEnabledTotal()
 })
 
@@ -129,15 +139,29 @@ async function refreshEnabledTotal() {
   }
 }
 
+let editKey = ''
+let refreshTimer
+onScopeDispose(() => {
+  clearTimeout(refreshTimer)
+  if (dialogVisible.value) memory.save(editKey, draft, false)
+  memory.save('missionDetail', detailVisible.value ? { id: detail.value?.mission?.missionId } : {}, false)
+})
+
+function restoreDraft(row) {
+  editKey = row ? 'mission:edit:' + row.missionId : 'mission:new'
+  Object.assign(draft, createMissionDraft(row), memory.read(editKey))
+  memory.save(editKey, {}, false)
+}
+
 function openCreate() {
   editing.value = false
-  Object.assign(draft, createMissionDraft())
+  restoreDraft()
   dialogVisible.value = true
 }
 
 function openEdit(row) {
   editing.value = true
-  Object.assign(draft, createMissionDraft(row))
+  restoreDraft(row)
   dialogVisible.value = true
 }
 
@@ -155,6 +179,7 @@ async function submitDraft() {
     : () => createMission(payload)
   const result = await run('save', action, { success: editing.value ? '任务已更新' : '任务已创建' })
   if (result === undefined) return
+  memory.save(editKey, {}, false)
   dialogVisible.value = false
   await reload()
   await refreshEnabledTotal()
@@ -286,7 +311,11 @@ async function stopCurrentRun(row) {
   if (result === undefined) return
   if (detail.value?.mission?.missionId) {
     // 收尾要关文件、写 manifest、落库，给一点时间再刷新
-    window.setTimeout(() => refreshDetail(detail.value.mission.missionId), 1200)
+    const id = detail.value.mission.missionId
+    clearTimeout(refreshTimer)
+    if (!pageGone) refreshTimer = window.setTimeout(() => {
+      if (detailVisible.value && detail.value?.mission?.missionId === id) refreshDetail(id)
+    }, 1200)
   }
 }
 
@@ -375,6 +404,7 @@ function stopDetailPolling() {
 }
 
 function startDetailPolling(missionId) {
+  if (pageGone || !detailVisible.value) return
   stopDetailPolling()
   detailTimer = window.setInterval(async () => {
     if (!detailVisible.value) {

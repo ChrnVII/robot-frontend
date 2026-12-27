@@ -1,10 +1,11 @@
 <script setup>
+import { usePageState } from '@/composables/usePageState'
 // 告警数据：服务端筛选 / 分页 + 定时自动刷新 + 登记处理结果。
 // 告警是"需要立刻知道"的数据，所以这里除了列表本身，还负责：
 //   1. 15s 自动刷新（页面可见时才跑）；
 //   2. 数量增加时在页面顶部提示「有 N 条新告警」；
 //   3. 侧栏角标与桌面通知由 usePlatformStatus 统一负责，避免重复弹两次。
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { onScopeDispose, computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Check, Delete, Refresh, RefreshRight, Search, Warning } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
@@ -28,6 +29,7 @@ const statusFilter = ref('')
 const autoRefresh = ref(true)
 const newAlertCount = ref(0)
 
+let alertBase = ''
 const handleVisible = ref(false)
 const handleForm = reactive({ alertId: '', status: 'handled', result: '' })
 
@@ -36,7 +38,10 @@ const { refresh: refreshWithFeedback } = useRefreshFeedback()
 
 const {
   rows, total, page, pageSize, loading, error, load, search, reload, setPage, setPageSize
-} = useServerTable(fetchAlertsPage, { pageSize: 10 })
+} = useServerTable(fetchAlertsPage, {
+  pageSize: 10, stateKey: 'table:Alerts', fields: { keyword, levelFilter, statusFilter, autoRefresh },
+  filters: () => ({ keyword: keyword.value, level: levelFilter.value, status: statusFilter.value })
+})
 
 // 列只放后端真实返回的字段。此前有 站点/鸡笼/层/图片名称 四列，
 // 而 alerts 表的 _to_public 对这几项恒返回 null/空串（新链路没有这些维度），
@@ -63,6 +68,9 @@ const headerDescription = computed(() => {
 })
 
 let filterTimer = null
+const memory = usePageState()
+let pageGone = false
+onScopeDispose(() => { pageGone = true; clearTimeout(filterTimer) })
 watch([keyword, levelFilter, statusFilter], () => {
   if (filterTimer) window.clearTimeout(filterTimer)
   filterTimer = window.setTimeout(() => {
@@ -74,12 +82,15 @@ let autoTimer = null
 
 onMounted(async () => {
   await load()
+  if (pageGone) return
   await refreshSummary()
+  if (pageGone) return
   startAuto()
   document.addEventListener('visibilitychange', handleVisibility)
 })
 
 onBeforeUnmount(() => {
+  if (handleVisible.value) memory.save('alert:' + handleForm.alertId, { base: alertBase, form: handleForm }, false)
   stopAuto()
   document.removeEventListener('visibilitychange', handleVisibility)
 })
@@ -141,6 +152,14 @@ function openHandle(row) {
   handleForm.alertId = row.alertId
   handleForm.status = row.status === 'open' ? 'handled' : row.status
   handleForm.result = row.result || ''
+  alertBase = JSON.stringify([row.status, row.result, row.handledAt])
+  const saved = memory.read('alert:' + row.alertId)
+  if (saved.form && saved.base === alertBase) Object.assign(handleForm, saved.form)
+  else if (saved.form) {
+    handleForm.result = saved.form.result
+    ElMessage.warning('告警已由其他人更新，已保留草稿说明，请核对最新处理状态')
+  }
+  memory.save('alert:' + row.alertId, {}, false)
   handleVisible.value = true
 }
 
@@ -159,6 +178,7 @@ async function submitHandle() {
     result: handleForm.result.trim()
   }), { success: '处理结果已登记' })
   if (result === undefined) return
+  memory.save('alert:' + handleForm.alertId, {}, false)
   handleVisible.value = false
   await reload()
   await refreshSummary()
