@@ -54,10 +54,9 @@ const routes = [
     component: () => import('../views/ChassisView.vue')
   },
   {
-    path: '/track', // 底盘循迹（独立后端）
-    name: 'track',
-    meta: { title: '底盘循迹' },
-    component: () => import('../views/track.vue')
+    path: '/track', // 旧的底盘循迹入口，兼容书签并转入移动底盘页
+    name: 'track-legacy',
+    redirect: (to) => ({ path: '/devices', query: { ...to.query, tab: 'agv' } })
   },
   {
     path: '/runs', // 运行数据（旧入口，已并入任务）

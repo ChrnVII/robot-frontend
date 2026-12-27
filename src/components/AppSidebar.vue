@@ -54,8 +54,7 @@ watch(collapsed, (value) => {
   } catch {
     /* 隐私模式忽略 */
   }
-  // 把折叠状态同步到 <html>：其他页面（如底盘循迹的登录遮罩）需要知道
-  // 侧栏当前实际占多宽，才能让开正确的距离。
+  // 把折叠状态同步到 <html>，供需要适配侧栏宽度的页面使用。
   syncSidebarFlag(value)
 })
 
@@ -66,9 +65,7 @@ function syncSidebarFlag(value) {
 
 syncSidebarFlag(collapsed.value)
 
-// 底盘循迹对接的是独立后端，不属于 dashboard 模块，单独挂在「设备控制」组。
-const TRACK_NAV_ITEM = { key: 'track', path: '/track', label: '底盘循迹' }
-// 底盘巡检（9101 控制台）：与 track 同款独立入口，排在底盘循迹之前。
+// 底盘巡检（9101 控制台）作为独立入口放在设备组。
 const CHASSIS_NAV_ITEM = { key: 'chassis', path: '/chassis', label: '底盘巡检' }
 
 const navigation = computed(() => {
@@ -79,8 +76,7 @@ const navigation = computed(() => {
       path: module.path,
       label: module.label
     })),
-    CHASSIS_NAV_ITEM,
-    TRACK_NAV_ITEM
+    CHASSIS_NAV_ITEM
   ].map((item) => ({
     ...item,
     icon: moduleIcon(item.key),

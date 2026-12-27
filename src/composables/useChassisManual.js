@@ -666,6 +666,9 @@ function start() {
   window.addEventListener('gamepaddisconnected', onGamepadDisconnected)
   document.addEventListener('visibilitychange', onVisibilityChange)
   gamepadTimer = window.setInterval(pollGamepad, 50)
+  // 应用启动或刷新后，必须先确认手柄所有输入回中，避免已按住的摇杆
+  // 在操作员重新勾选现场确认后立刻恢复成运动指令。
+  inputNeutralRequired = inputSource.value === 'gamepad'
   refreshGamepads()
   void pollManual(gen)
 }
@@ -701,6 +704,14 @@ watch(chassisStatus, (telemetry) => {
     inputNeutralRequired = inputSource.value !== 'page'
     release()
   }
+})
+
+// 状态值可能没有变化但采样时刻已经过期。安全门禁以 3.5 秒为新鲜度上限，
+// 在一次慢请求期间也必须停止现有按住会话，不能等到下一次状态响应才发现过期。
+watch(statusFresh, (fresh) => {
+  if (fresh || !hold) return
+  inputNeutralRequired = inputSource.value !== 'page'
+  release()
 })
 
 export function useChassisManual() {

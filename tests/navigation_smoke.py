@@ -59,8 +59,12 @@ with sync_playwright() as pw:
         assert 'tab=cloud' in page.url
         go("devices")
         assert 'tab=agv' in page.url
-        for path in ['alerts','home','cam','chassis','track','detect']:
+        for path in ['alerts','home','cam','chassis','detect']:
             go(path)
+        assert page.locator('.sidebar-nav').get_by_role('link', name='底盘循迹').count() == 0
+        page.goto('http://localhost:39781/track?source=legacy')
+        page.wait_for_url('**/devices?source=legacy&tab=agv')
+        assert page.locator('.hub-tabs').get_by_role('tab', name='移动底盘').get_attribute('aria-selected') == 'true'
         print('all links',errors[:5],writes[:6])
         for i in range(30):
             for path in ['capture','cam','settings','detect']:

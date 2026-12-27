@@ -1,6 +1,5 @@
 <script setup>
-// 设备枢纽：升降 / 移动底盘。两个页面原本各占一个侧栏位，实际是同一类操作。
-// 「底盘循迹」不并入：它对接独立后端（9100），有自带登录遮罩与整页布局。
+// 设备枢纽统一承载升降与移动底盘控制。
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LiftView from './LiftView.vue'

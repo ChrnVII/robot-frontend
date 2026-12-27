@@ -3,7 +3,7 @@
 // 且「运行总览」和「智能检测」都用了 Odometer、「任务管理」和「默认任务」都用 Document，
 // 侧栏出现两个一模一样的图标。这里统一收敛并给每个入口配唯一图标。
 import {
-  Bell, Connection, Cpu, DataLine, Document, Files, Film, Guide, MapLocation, Monitor,
+  Bell, Connection, Cpu, DataLine, Document, Files, Film, MapLocation, Monitor,
   Operation, Setting, Van, VideoCamera
 } from '@element-plus/icons-vue'
 
@@ -22,7 +22,6 @@ export const MODULE_META = {
   capture: { icon: Film, group: 'work' },
   cam: { icon: VideoCamera, group: 'device' },
   devices: { icon: Operation, group: 'device' },
-  track: { icon: Guide, group: 'device' },
   chassis: { icon: Van, group: 'device' },
   tasks: { icon: Document, group: 'data' },
   alerts: { icon: Bell, group: 'data' },

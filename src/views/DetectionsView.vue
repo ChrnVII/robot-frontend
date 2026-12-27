@@ -395,7 +395,34 @@ const report = reactive({
   visible: false, folder: '', generating: false, error: '', url: '',
   summary: null, events: [], savingEvent: ''
 })
+const reportRowFilter = ref('all')
 const taskPicker = reactive({ visible: false, loading: false, items: [], picked: memory.read('review:last').folder || '', error: '' })
+
+const reportRowOptions = computed(() => {
+  const rows = [...new Set(report.events
+    .filter(event => event.rowStatus === 'ok' && Number.isInteger(Number(event.rowNo)) && Number(event.rowNo) > 0)
+    .map(event => Number(event.rowNo)))].sort((a, b) => a - b)
+  return [
+    { value: 'all', label: '全部排号' },
+    ...rows.map(rowNo => ({ value: String(rowNo), label: `第 ${rowNo} 排` })),
+    ...(report.events.some(event => event.rowStatus !== 'ok' || !Number.isInteger(Number(event.rowNo)) || Number(event.rowNo) <= 0)
+      ? [{ value: 'unverified', label: '排号待核对' }] : [])
+  ]
+})
+const visibleReportEvents = computed(() => {
+  if (reportRowFilter.value === 'all') return report.events
+  if (reportRowFilter.value === 'unverified') {
+    return report.events.filter(event => event.rowStatus !== 'ok' || !Number.isInteger(Number(event.rowNo)) || Number(event.rowNo) <= 0)
+  }
+  return report.events.filter(event => event.rowStatus === 'ok' && Number(event.rowNo) === Number(reportRowFilter.value))
+})
+
+function reportRowLabel(event) {
+  const rowNo = Number(event?.rowNo)
+  return event?.rowStatus === 'ok' && Number.isInteger(rowNo) && rowNo > 0
+    ? `第 ${rowNo} 排`
+    : '排号待核对'
+}
 
 function currentTaskFolder() {
   const dir = String(task.value.outputDir || '')
@@ -422,7 +449,7 @@ function restoreReviewPosition() {
   const saved = memory.read('review:position:' + report.folder)
   const list = reviewList.value
   if (!list || !saved.eventId) return
-  const index = report.events.findIndex(item => item.eventId === saved.eventId)
+  const index = visibleReportEvents.value.findIndex(item => item.eventId === saved.eventId)
   if (index >= 0) list.children[index]?.scrollIntoView({ block: 'nearest' })
 }
 const reviewReasons = {
@@ -440,6 +467,7 @@ async function generateReportFor(folder) {
     const value = unwrap(await generateInspectionReport(folder), {})
     if (disposed || report.folder !== folder) return
     report.summary = value.summary || null
+    reportRowFilter.value = 'all'
     report.events = (value.events || []).map(event => {
       const saved = memory.read('review:' + JSON.stringify([folder, event.eventId]))
       const revision = event.revision ?? 0
@@ -941,12 +969,28 @@ onBeforeUnmount(() => {
         <span v-if="report.summary.imagesSkipped" role="alert">跳过保存 {{ report.summary.imagesSkipped }} 张。</span>
         <span v-if="report.summary.eventSaveErrors" role="alert">保存失败 {{ report.summary.eventSaveErrors }} 次。</span>
         事件 {{ report.summary.events || 0 }} 条 · 编号待核实 {{ report.summary.pending || 0 }} 条 · 位置待核实 {{ report.summary.unresolved || 0 }} 条 · 缺失 {{ report.summary.missing || 0 }} 次
+        <span v-if="report.summary.eventsWithRow != null || report.summary.pendingRows != null">
+          · 排号已确认 {{ report.summary.eventsWithRow || 0 }} 条 · 排号待核对 {{ report.summary.pendingRows || 0 }} 条
+        </span>
       </p>
-      <div ref="reviewList" v-if="report.events.length" class="report-cages">
-        <div v-for="event in report.events" :key="event.eventId" class="report-cage-row">
+      <div v-if="report.events.length" class="report-review-toolbar">
+        <span>事件校对</span>
+        <span class="report-review-count">显示 {{ visibleReportEvents.length }} / {{ report.events.length }} 条</span>
+        <el-select v-model="reportRowFilter" size="small" class="report-row-filter" aria-label="按鸡舍排号筛选报告事件">
+          <el-option v-for="option in reportRowOptions" :key="option.value" :value="option.value" :label="option.label" />
+        </el-select>
+      </div>
+      <div ref="reviewList" v-if="visibleReportEvents.length" class="report-cages">
+        <div v-for="event in visibleReportEvents" :key="event.eventId" class="report-cage-row">
           <span class="mono">{{ (event.time || '').replace('T', ' ').slice(0, 19) }}</span>
           <span>{{ (event.triggerCameras || []).join('、') }}</span>
           <span>{{ event.layerLabel || event.layer }}</span>
+          <el-tag size="small" :type="event.rowStatus === 'ok' && Number.isInteger(Number(event.rowNo)) && Number(event.rowNo) > 0 ? 'success' : 'warning'" effect="plain">
+            {{ reportRowLabel(event) }}
+          </el-tag>
+          <span v-if="reportRowLabel(event) === '排号待核对' && event.rowReviewReason" class="row-review-reason" :title="event.rowReviewReason">
+            {{ event.rowReviewReason }}
+          </span>
           <span v-if="event.reviewReason">{{ reviewReasons[event.reviewReason] || '待核实' }}</span>
           <span v-if="event.suggestedCageNumber != null && event.cageNumber == null">候选 {{ event.suggestedCageNumber }}</span>
           <span v-if="event.conflict != null" role="alert">版本已变化，原草稿 {{ event.conflict || '待核实' }}</span>
@@ -954,6 +998,7 @@ onBeforeUnmount(() => {
           <el-button link type="primary" :loading="report.savingEvent === event.eventId" :disabled="!!report.savingEvent" @click="saveEventCage(event)">保存并重生成</el-button>
         </div>
       </div>
+      <el-empty v-else-if="report.events.length" description="当前筛选条件下没有事件" :image-size="48" />
       <iframe v-if="report.url" :src="report.url" class="report-frame" title="巡检报告"></iframe>
       <template #footer>
         <el-button :disabled="!!report.savingEvent" :loading="report.generating" @click="generateReportFor(report.folder)">重新生成报告</el-button>
@@ -1015,6 +1060,11 @@ h3 { margin: 0; font-size: 15px; font-weight: 600; }
 @media (max-width: 800px) { .setup-grid, .result-grid { grid-template-columns: 1fr; } }
 
 .report-frame { width: 100%; height: 62vh; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; margin-top: 8px; }
+.report-review-toolbar { display: flex; align-items: center; gap: 10px; margin: 10px 0 5px; font-size: 12px; font-weight: 600; }
+.report-review-count { flex: 1; color: var(--el-text-color-secondary); font-weight: 400; }
+.report-row-filter { width: 150px; }
+.row-review-reason { max-width: 240px; overflow: hidden; color: var(--el-color-warning); text-overflow: ellipsis; white-space: nowrap; }
 .report-cages { max-height: 32vh; overflow: auto; margin: 8px 0; display: flex; flex-direction: column; gap: 6px; }
 .report-cage-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+@media (max-width: 650px) { .report-review-toolbar { flex-wrap: wrap; } .report-row-filter { width: 100%; } }
 </style>

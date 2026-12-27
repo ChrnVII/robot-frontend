@@ -12,6 +12,10 @@ import AppSidebar from '@/components/AppSidebar.vue'
 import { usePlatformStatus } from '@/composables/usePlatformStatus'
 import { useActiveInspection } from '@/composables/useActiveInspection'
 import { useStateStreamStatus } from '@/composables/useStateStreamStatus'
+import { useChassisManual } from '@/composables/useChassisManual'
+import { useChassisStatus } from '@/composables/useChassisStatus'
+import { useChassisTimedTurn } from '@/composables/useChassisTimedTurn'
+import GlobalChassisControl from '@/components/chassis/GlobalChassisControl.vue'
 import { getRobotState } from '@/api/telemetry'
 import { emergencyStop, resetEmergency } from '@/api/safety'
 import { unwrap } from '@/api/envelope'
@@ -29,6 +33,12 @@ const activeTask = computed(() => activeInspection.task.value)
 // 状态推送是否还活着：断了要让人看见，否则"数据不跳"会被当成机器人卡住。
 const stateStream = useStateStreamStatus()
 const streamDegraded = stateStream.degraded
+
+// 底盘手动控制在应用级只启动一次。路由切换会卸载页面组件，不能让它同时
+// 卸载手柄监听与状态轮询，否则离开底盘巡检页后手柄控制会失效。
+const chassisStatus = useChassisStatus()
+const chassisTimedTurn = useChassisTimedTurn()
+const chassisManual = useChassisManual()
 
 /* ------------------------------ 全局急停 ------------------------------ */
 // 急停是锁存语义：触发后 robot-core 会一直拒绝升降/底盘/任务命令，必须显式复位。
@@ -137,12 +147,18 @@ onMounted(() => {
   startEstopPolling()
   activeInspection.start()
   stateStream.start()
+  chassisStatus.start()
+  chassisTimedTurn.start()
+  chassisManual.start()
 })
 
 onBeforeUnmount(() => {
   if (estopTimer) window.clearInterval(estopTimer)
   estopTimer = null
   stateStream.stop()
+  chassisManual.stop()
+  chassisTimedTurn.stop()
+  chassisStatus.stop()
 })
 
 async function retry() {
@@ -211,6 +227,7 @@ async function retry() {
         </RouterView>
       </main>
     </section>
+    <GlobalChassisControl />
     </div>
   </el-config-provider>
 </template>
@@ -235,7 +252,8 @@ async function retry() {
 }
 
 .page-content {
-  padding: 24px var(--app-page-gutter) 36px;
+  /* 给应用级底盘控制坞留出滚动空间，避免挡住页面底部的任务按钮或表单。 */
+  padding: 24px var(--app-page-gutter) 110px;
   flex: 1;
   min-width: 0;
   max-width: 100%;
@@ -316,7 +334,7 @@ async function retry() {
 
 @media (max-width: 900px) {
   .page-content {
-    padding: 16px var(--app-page-gutter) 28px;
+    padding: 16px var(--app-page-gutter) 96px;
   }
 
   .offline-banner {
