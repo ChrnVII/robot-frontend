@@ -372,9 +372,19 @@ async function start() {
   finally { busy.value = '' }
 }
 async function stop() {
+  // 停止请求可能需要等待检测线程收尾。第一次点击后必须立即锁定，
+  // 防止第二次点击把同一个 taskRunId 再发给已经清理完 _active 的 worker。
+  if (busy.value === 'stop' || !task.value.taskRunId || !active.value) return
+  const id = task.value.taskRunId
+  const previousState = task.value.state
   busy.value = 'stop'
+  task.value = { ...task.value, state: 'stopping' }
+  remember()
+  // 推送连接可能保持 OPEN 却不再发送终态，停止后强制保留轮询兜底。
+  startPolling()
   try {
-    applyStatus(unwrap(await stopInspection(task.value.taskRunId), {}))
+    const stopped = unwrap(await stopInspection(id), {})
+    if (stopped && typeof stopped === 'object') applyStatus(stopped)
     current.refresh()
     if (disposed) return
     const folder = currentTaskFolder()
@@ -386,7 +396,35 @@ async function stop() {
         await generateReportFor(folder)
       } catch { /* 用户选「否」 */ }
     }
-  } catch (error) { ElMessage.error(apiErrorMessage(error, '停止任务失败')) }
+  } catch (error) {
+    // worker 已经完成收尾、重启恢复或状态文件被清理时，重复 stop 会返回
+    // NOT_FOUND。先读一次真实状态，终态按停止成功收敛，避免现场误以为停
+    // 止失败而反复点击。只有仍处于活动态才保留错误提示。
+    if (error?.status === 404 || error?.response?.status === 404
+      || error?.code === 'NOT_FOUND' || error?.response?.data?.code === 'NOT_FOUND') {
+      try {
+        const latest = unwrap(await getInspectionStatus(id), {})
+        if (latest?.state && ['stopped', 'completed', 'failed'].includes(String(latest.state))) {
+          applyStatus(latest)
+          current.refresh()
+          ElMessage.success(latest.state === 'failed' ? '检测已结束（任务异常退出）' : '检测已停止')
+          return
+        }
+      } catch (statusError) {
+        if (statusError?.status === 404 || statusError?.response?.status === 404) {
+          task.value = { state: 'idle', cameraIds: [] }
+          memory.save('detect:last', {})
+          stopStatusChannel()
+          current.refresh()
+          ElMessage.success('检测任务已结束')
+          return
+        }
+      }
+    }
+    // 保留活动任务的上下文，轮询会继续尝试收敛状态。
+    task.value = { ...task.value, state: previousState }
+    ElMessage.error(apiErrorMessage(error, '停止任务失败'))
+  }
   finally { busy.value = '' }
 }
 
@@ -851,7 +889,7 @@ onBeforeUnmount(() => {
         <p class="config-note">自动保存至 ./data/cams/日期时间-任务名/</p>
         <div class="controls">
           <el-button type="primary" :icon="VideoPlay" :loading="busy === 'start'" :disabled="active || restoring || Boolean(statusError) || current.busy.value || !!current.error.value" @click="start">启动检测</el-button>
-          <el-button :icon="VideoPause" :loading="busy === 'stop'" :disabled="!active || task.state === 'stopping'" @click="stop">停止检测</el-button>
+          <el-button :icon="VideoPause" :loading="busy === 'stop'" :disabled="!active || task.state === 'stopping' || busy === 'stop'" @click="stop">停止检测</el-button>
           <el-button :loading="syncBusy" title="立即将共享根目录全量同步到平台" @click="syncNow">立即同步到云端</el-button>
           <el-tag :type="task.state === 'failed' ? 'danger' : active ? 'success' : 'info'">{{ stateLabel }}</el-tag>
         </div>
